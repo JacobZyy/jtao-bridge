@@ -1,0 +1,194 @@
+# jtao-bridge M1 Architecture & Wire Contract
+
+This document locks the shared process, HTTP/SSE, boundary-classifier, and security-gate contracts between `jtao-bridge` (Go) and `t3code` (TypeScript/React).
+
+## 1. Process Contract
+
+`jtao-bridge serve --addr 127.0.0.1:0` MUST print the listening line to stdout as soon as the TCP listener is bound:
+
+```text
+jtao-bridge listening on http://127.0.0.1:<port>
+```
+
+T3 Code's `JtaoBridgeRuntime` parses this line (matching the `jtao ui` pattern) to discover the managed loopback URL.
+
+## 2. Storage & Config Layout
+
+- **Config**: `~/.jtao-bridge/config.json` (overridable via `JTAO_BRIDGE_CONFIG`)
+  - `ownerOpenId` (`string`)
+  - `allowedChatIds` (`string[]`)
+  - `channelMode` (`"lark_cli" | "sdk_ws"`)
+  - `botEnabled` (`boolean`)
+  - `autoDispatchFix` (`boolean`)
+  - `projects` (`BugProjectConfig[]`)
+- **Database**: `~/.jtao-bridge/bridge.db` (overridable via `JTAO_BRIDGE_DB`)
+  - Pure-Go `modernc.org/sqlite` in WAL mode (`SetMaxOpenConns(1)`).
+  - Tables: `bot_events`, `bug_projects`, `bug_cards`, `bug_workitem_links`, `audit_logs`.
+
+## 3. HTTP + SSE API Contract
+
+All endpoints live under `/api/...` on `jtao-bridge` (proxied by T3 Code under `/api/jtao-bridge/...`).
+
+### `GET /api/health`
+
+```json
+{
+  "ok": true,
+  "version": "0.1.0",
+  "lark": {
+    "mode": "lark_cli",
+    "connected": true,
+    "ready": true,
+    "error": ""
+  },
+  "meegle": {
+    "authenticated": true,
+    "lastSyncAt": "2026-12-10T14:00:00Z",
+    "error": ""
+  },
+  "jtao": {
+    "available": true,
+    "binaryPath": "/Users/jacobzha/.local/bin/jtao"
+  }
+}
+```
+
+### `GET /api/bugs/overview`
+
+Returns `BugOverviewSnapshot`:
+
+```json
+{
+  "generatedAt": "2026-12-10T14:00:00Z",
+  "health": { "...": "..." },
+  "counts": {
+    "total": 0,
+    "triaging": 0,
+    "fixing": 0,
+    "needsHuman": 0,
+    "outOfScope": 0,
+    "pendingVerify": 0,
+    "resolved": 0
+  },
+  "projects": [
+    {
+      "id": "proj-1",
+      "name": "Example Frontend",
+      "meegleProjectKey": "example_key",
+      "feishuChatIds": ["oc_xxx"],
+      "workspaceRoot": "/abs/path/to/repo",
+      "repoRole": "frontend",
+      "ownedPaths": ["src/", "apps/web/"],
+      "apiClientPaths": ["src/api/", "src/services/"],
+      "deliveryMode": "merge_and_push",
+      "meegleBugType": "issue",
+      "meegleResolveFieldKey": "resolution_reason",
+      "enabled": true
+    }
+  ],
+  "cards": [
+    {
+      "id": "bug_xxx",
+      "sourceType": "lark_im",
+      "sourceChatId": "oc_xxx",
+      "sourceMessageId": "om_xxx",
+      "meegleProjectKey": "example_key",
+      "meegleWorkItemId": "123456",
+      "meegleUrl": "https://project.feishu.cn/...",
+      "title": "Button alignment broken",
+      "description": "...",
+      "reporter": "ou_xxx",
+      "columnStatus": "triaging",
+      "boundaryVerdict": "frontend_local",
+      "boundaryReason": "...",
+      "triageSummary": "...",
+      "evidenceRefs": ["file:src/App.tsx:42"],
+      "handoffDraft": "",
+      "decisionQuestions": [],
+      "verifyGuide": "",
+      "resolutionReasonDraft": "",
+      "resolutionReasonFinal": "",
+      "externalSyncStatus": "not_synced",
+      "externalSyncError": "",
+      "workspaceRoot": "/abs/path/to/repo",
+      "linkedWorkItems": [
+        {
+          "workspacePath": "/abs/path/to/repo",
+          "workItemId": "fix-bug-123",
+          "title": "...",
+          "state": "running",
+          "branch": "",
+          "commitHash": ""
+        }
+      ],
+      "createdAt": "2026-12-10T14:00:00Z",
+      "updatedAt": "2026-12-10T14:00:00Z"
+    }
+  ]
+}
+```
+
+Valid enums:
+- `sourceType`: `"lark_im" | "meegle" | "manual"`
+- `repoRole`: `"frontend" | "backend" | "fullstack"`
+- `deliveryMode`: `"merge_and_push" | "branch_release" | "local_only"`
+- `columnStatus`: `"triaging" | "fixing" | "needs_human" | "out_of_scope" | "pending_verify" | "resolved"`
+- `boundaryVerdict`: `"frontend_local" | "out_of_scope_backend" | "needs_human" | "unknown"`
+- `externalSyncStatus`: `"not_synced" | "syncing" | "synced" | "sync_failed"`
+
+### `GET /api/bugs/events`
+
+Server-Sent Events (`text/event-stream`) emitting:
+- `event: snapshot` with JSON-encoded `BugOverviewSnapshot` whenever state changes (and initial snapshot on connect)
+- `: keepalive` comment every 20 seconds
+
+### `POST /api/bugs/sync`
+Request: `{ "projectId"?: string }`
+Triggers immediate Meegle sync across enabled projects (or one project) and returns updated sync summary + snapshot.
+
+### `POST /api/bugs/triage`
+Request: `{ "bugId": string, "extraContext"?: string }`
+Re-runs the 3-tier boundary classifier & triage for the card.
+
+### `POST /api/bugs/dispatch-fix`
+Request: `{ "bugId": string, "workspaceRoot"?: string, "objectiveOverride"?: string, "deliveryMode"?: string }`
+Creates and launches a `jtao` Solo WorkItem via `jtao` CLI (`jtao work create` + `jtao solo run`), links it to the bug card, and transitions `columnStatus` to `"fixing"`.
+
+### `POST /api/bugs/move`
+Request: `{ "bugId": string, "targetColumn": string, "note"?: string }`
+Moves a card manually between non-terminal columns (`"triaging" | "fixing" | "needs_human" | "out_of_scope" | "pending_verify"`).
+Direct move to `"resolved"` MUST be rejected with HTTP 400; callers MUST use `POST /api/bugs/resolve`.
+
+### `POST /api/bugs/resolve`
+Request: `{ "bugId": string, "resolutionReason": string, "transitionId"?: string, "replyInChat": boolean }`
+Human-initiated resolution endpoint:
+1. Mints a single-use `HumanApprovalToken` inside the request handler.
+2. Calls Meegle CLI to transition the external work item state/node and backfill `resolutionReason`.
+3. Sends a Feishu chat reply ONLY if `replyInChat === true`.
+4. Updates the card to `columnStatus = "resolved"`, records `resolutionReasonFinal` and `externalSyncStatus` (`"synced"` or `"sync_failed"` with `externalSyncError`).
+
+### `GET /api/bugs/config` & `POST /api/bugs/config`
+Reads or updates `~/.jtao-bridge/config.json` (`ownerOpenId`, `allowedChatIds`, `channelMode`, `projects`, `botEnabled`, `autoDispatchFix`).
+
+### `POST /api/bot/toggle`
+Request: `{ "enabled": boolean }`
+Starts or stops the live event listener and persists `botEnabled`.
+
+## 4. 3-Tier Frontend/Backend Boundary Classifier (`internal/boundary`)
+
+1. **Workspace Ownership Manifest**: Uses project config (`repoRole`, `ownedPaths`, `apiClientPaths`, `meegleRoleHints`) to know what code this repository owns.
+2. **Deterministic Signal Extraction**: Scans bug text/attachments/logs for strong signals:
+   - Backend signals: HTTP 5xx/403/502, backend Java/Go/Python/SQL stack traces, DB/RPC errors, missing/changed backend enum or response schema.
+   - Frontend signals: CSS/layout/styling, DOM/browser JS TypeError, client component state/validation, wrong request parameter sent by frontend API client.
+3. **Read-Only Codex Code Verification**: Invokes `codex exec` in `read-only` sandbox against the mapped workspace with a strict JSON Schema.
+   - **Fail-safe iron rules**:
+     - Classify `frontend_local` (and auto-dispatch `jtao` Solo) ONLY when concrete local file root cause is verified and no backend API contract change is required.
+     - If local frontend code obeys the API contract and the fault lies in backend data, logic, or 5xx response → classify `out_of_scope_backend`, include exact local API call `file:line` + `handoffDraft` for backend transfer, and NEVER patch frontend as a workaround.
+     - If evidence is insufficient or cross-end contract is ambiguous → classify `needs_human` with 1–3 concise `decisionQuestions` so the user can inspect or launch a T3 Code thread from the card.
+
+## 5. Four Hard Security Gates (`internal/gateway`)
+
+1. **Allowlist + `@me` Gate**: Only accept group messages where `chat_id` is in `allowedChatIds` AND (`mentions` contains `ownerOpenId` or direct P2P from `ownerOpenId`). Unmatched events are discarded in Go with 0 LLM calls.
+2. **Idempotent Deduplication Gate**: Unique index on `(channel, idempotency_key)` in `bot_events` prevents duplicate cards on reconnect.
+3. **Single-Purpose `bug_specialist` Lock**: No general chat fallback; non-bug chatter is silently recorded as `ignored` with zero reply.
+4. **Physical Outbound Write Guard**: Automated background triage/reconciliation only holds local read/card/Solo-dispatch capabilities; Meegle transitions and Feishu chat replies require a `HumanApprovalToken` minted exclusively by `POST /api/bugs/resolve` or `jtao-bridge bug resolve --yes`.

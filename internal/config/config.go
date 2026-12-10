@@ -1,0 +1,231 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+type ChannelMode string
+
+const (
+	ChannelModeLarkCLI ChannelMode = "lark_cli"
+	ChannelModeSDKWS   ChannelMode = "sdk_ws"
+)
+
+type RepoRole string
+
+const (
+	RepoRoleFrontend  RepoRole = "frontend"
+	RepoRoleBackend   RepoRole = "backend"
+	RepoRoleFullstack RepoRole = "fullstack"
+)
+
+type DeliveryMode string
+
+const (
+	DeliveryModeMergeAndPush  DeliveryMode = "merge_and_push"
+	DeliveryModeBranchRelease DeliveryMode = "branch_release"
+	DeliveryModeLocalOnly     DeliveryMode = "local_only"
+)
+
+type Config struct {
+	OwnerOpenID     string             `json:"ownerOpenId"`
+	AllowedChatIDs  []string           `json:"allowedChatIds"`
+	ChannelMode     ChannelMode        `json:"channelMode"`
+	BotEnabled      bool               `json:"botEnabled"`
+	AutoDispatchFix bool               `json:"autoDispatchFix"`
+	Projects        []BugProjectConfig `json:"projects"`
+}
+
+type BugProjectConfig struct {
+	ID                    string       `json:"id"`
+	Name                  string       `json:"name"`
+	MeegleProjectKey      string       `json:"meegleProjectKey"`
+	FeishuChatIDs         []string     `json:"feishuChatIds"`
+	WorkspaceRoot         string       `json:"workspaceRoot"`
+	RepoRole              RepoRole     `json:"repoRole"`
+	OwnedPaths            []string     `json:"ownedPaths"`
+	APIClientPaths        []string     `json:"apiClientPaths"`
+	DeliveryMode          DeliveryMode `json:"deliveryMode"`
+	MeegleBugType         string       `json:"meegleBugType"`
+	MeegleResolveFieldKey string       `json:"meegleResolveFieldKey"`
+	MeegleRoleHints       []string     `json:"meegleRoleHints,omitempty"`
+	Enabled               bool         `json:"enabled"`
+}
+
+func Default() Config {
+	return Config{
+		ChannelMode:    ChannelModeLarkCLI,
+		AllowedChatIDs: []string{},
+		Projects:       []BugProjectConfig{},
+	}
+}
+
+func ConfigPath() (string, error) {
+	return bridgePath("JTAO_BRIDGE_CONFIG", "config.json")
+}
+
+func DBPath() (string, error) {
+	return bridgePath("JTAO_BRIDGE_DB", "bridge.db")
+}
+
+func bridgePath(env, filename string) (string, error) {
+	if path := os.Getenv(env); path != "" {
+		return path, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory for %s: %w", filename, err)
+	}
+	return filepath.Join(home, ".jtao-bridge", filename), nil
+}
+
+func Load() (Config, error) {
+	path, err := ConfigPath()
+	if err != nil {
+		return Config{}, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("read config %q: %w", path, err)
+	}
+	defaults := Default()
+	cfg := &defaults
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return Config{}, fmt.Errorf("decode config %q: %w", path, err)
+	}
+	if cfg == nil {
+		return Config{}, fmt.Errorf("config %q must be a JSON object", path)
+	}
+	if err := cfg.Validate(); err != nil {
+		return Config{}, fmt.Errorf("validate config %q: %w", path, err)
+	}
+	return *cfg, nil
+}
+
+func Save(cfg Config) error {
+	return save(cfg, true)
+}
+
+// Initialize creates the default config if another process has not created it yet.
+func Initialize() error {
+	return save(Default(), false)
+}
+
+func save(cfg Config, replace bool) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	path, err := ConfigPath()
+	if err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode config: %w", err)
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create config directory %q: %w", dir, err)
+	}
+	file, err := os.CreateTemp(dir, ".config-*")
+	if err != nil {
+		return fmt.Errorf("create temporary config in %q: %w", dir, err)
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.Write(append(data, '\n'))
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return fmt.Errorf("write config %q: %w", path, err)
+	}
+	if replace {
+		if err := os.Rename(file.Name(), path); err != nil {
+			return fmt.Errorf("replace config %q: %w", path, err)
+		}
+	} else if err := os.Link(file.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("create config %q: %w", path, err)
+	}
+	return nil
+}
+
+func (cfg Config) Validate() error {
+	switch cfg.ChannelMode {
+	case ChannelModeLarkCLI, ChannelModeSDKWS:
+	default:
+		return fmt.Errorf("invalid channelMode %q", cfg.ChannelMode)
+	}
+	if cfg.BotEnabled && cfg.OwnerOpenID == "" {
+		return errors.New("ownerOpenId is required when botEnabled is true")
+	}
+	if strings.TrimSpace(cfg.OwnerOpenID) != cfg.OwnerOpenID {
+		return errors.New("ownerOpenId must be an ID without surrounding whitespace")
+	}
+	if err := validateChatIDs("allowedChatIds", cfg.AllowedChatIDs); err != nil {
+		return err
+	}
+
+	projectIDs := make(map[string]struct{}, len(cfg.Projects))
+	for i, project := range cfg.Projects {
+		if err := project.validate(); err != nil {
+			return fmt.Errorf("projects[%d]: %w", i, err)
+		}
+		if _, exists := projectIDs[project.ID]; exists {
+			return fmt.Errorf("duplicate project id %q", project.ID)
+		}
+		projectIDs[project.ID] = struct{}{}
+	}
+	return nil
+}
+
+func (project BugProjectConfig) validate() error {
+	if strings.TrimSpace(project.ID) == "" {
+		return errors.New("id is required")
+	}
+	if strings.TrimSpace(project.Name) == "" {
+		return errors.New("name is required")
+	}
+	if project.Enabled && strings.TrimSpace(project.MeegleProjectKey) == "" {
+		return errors.New("meegleProjectKey is required when enabled")
+	}
+	if (project.Enabled || project.WorkspaceRoot != "") && !filepath.IsAbs(project.WorkspaceRoot) {
+		return errors.New("workspaceRoot must be an absolute path")
+	}
+	switch project.RepoRole {
+	case RepoRoleFrontend, RepoRoleBackend, RepoRoleFullstack:
+	default:
+		return fmt.Errorf("invalid repoRole %q", project.RepoRole)
+	}
+	switch project.DeliveryMode {
+	case DeliveryModeMergeAndPush, DeliveryModeBranchRelease, DeliveryModeLocalOnly:
+	default:
+		return fmt.Errorf("invalid deliveryMode %q", project.DeliveryMode)
+	}
+	if err := validateChatIDs("feishuChatIds", project.FeishuChatIDs); err != nil {
+		return err
+	}
+	if err := validateLocalPaths("ownedPaths", project.OwnedPaths); err != nil {
+		return err
+	}
+	return validateLocalPaths("apiClientPaths", project.APIClientPaths)
+}
+
+func validateChatIDs(field string, ids []string) error {
+	for i, id := range ids {
+		if id == "" || strings.TrimSpace(id) != id {
+			return fmt.Errorf("%s[%d] must be a non-empty chat ID without surrounding whitespace", field, i)
+		}
+	}
+	return nil
+}
+
+func validateLocalPaths(field string, paths []string) error {
+	for i, path := range paths {
+		if !filepath.IsLocal(path) {
+			return fmt.Errorf("%s[%d] must be a path within workspaceRoot", field, i)
+		}
+	}
+	return nil
+}

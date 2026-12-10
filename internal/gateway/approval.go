@@ -1,0 +1,119 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"sync"
+)
+
+var ErrHumanApprovalRequired = errors.New("human approval required for outbound write")
+
+type ResolutionTarget struct {
+	BugID            string
+	MeegleProjectKey string
+	MeegleWorkItemID string
+	// ReplyMessageID is set only for an explicitly requested Feishu reply.
+	ReplyMessageID string
+}
+
+// HumanApprovalToken authorizes one resolution. Each approved write can be
+// attempted once during that resolution, including when its transport fails.
+type HumanApprovalToken struct {
+	approval *resolutionApproval
+}
+
+type approvalWrite uint8
+
+const (
+	writeMeegleTransition approvalWrite = 1 << iota
+	writeMeegleUpdate
+	writeFeishuReply
+	writeResolution
+)
+
+type resolutionApproval struct {
+	ctx    context.Context
+	target ResolutionTarget
+	mu     sync.Mutex
+	used   approvalWrite
+	closed bool
+}
+
+// WithHTTPResolution is called by POST /api/bugs/resolve after validating the
+// resolution request and loading its target card.
+func WithHTTPResolution(req *http.Request, target ResolutionTarget, resolve func(*HumanApprovalToken) error) error {
+	if req == nil || req.Method != http.MethodPost || req.URL == nil || req.URL.Path != "/api/bugs/resolve" {
+		return fmt.Errorf("%w: expected POST /api/bugs/resolve", ErrHumanApprovalRequired)
+	}
+	return withResolution(req.Context(), target, resolve)
+}
+
+// WithCLIResolution is called by bug resolve after parsing the --yes flag.
+func WithCLIResolution(ctx context.Context, yes bool, target ResolutionTarget, resolve func(*HumanApprovalToken) error) error {
+	if !yes {
+		return fmt.Errorf("%w: bug resolve requires --yes", ErrHumanApprovalRequired)
+	}
+	return withResolution(ctx, target, resolve)
+}
+
+func withResolution(ctx context.Context, target ResolutionTarget, resolve func(*HumanApprovalToken) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	approval := &resolutionApproval{ctx: ctx, target: target}
+	defer func() {
+		approval.mu.Lock()
+		approval.closed = true
+		approval.mu.Unlock()
+	}()
+	return resolve(&HumanApprovalToken{approval: approval})
+}
+
+func (token *HumanApprovalToken) AuthorizeMeegleTransition(projectKey, workItemID string) error {
+	return token.consume(writeMeegleTransition, projectKey, workItemID)
+}
+
+func (token *HumanApprovalToken) AuthorizeMeegleUpdate(projectKey, workItemID string) error {
+	return token.consume(writeMeegleUpdate, projectKey, workItemID)
+}
+
+func (token *HumanApprovalToken) AuthorizeFeishuReply(messageID string) error {
+	return token.consume(writeFeishuReply, "", messageID)
+}
+
+// AuthorizeResolution admits the card mutation itself, including resolutions
+// of local-only bugs that have no external write to consume.
+func (token *HumanApprovalToken) AuthorizeResolution(target ResolutionTarget) error {
+	if token == nil || token.approval == nil || target.BugID == "" || token.approval.target != target {
+		return ErrHumanApprovalRequired
+	}
+	return token.approval.consume(writeResolution)
+}
+
+func (token *HumanApprovalToken) consume(write approvalWrite, projectKey, id string) error {
+	if token == nil || token.approval == nil || id == "" {
+		return ErrHumanApprovalRequired
+	}
+	approval := token.approval
+	if write == writeFeishuReply {
+		if id != approval.target.ReplyMessageID {
+			return ErrHumanApprovalRequired
+		}
+	} else if projectKey == "" || projectKey != approval.target.MeegleProjectKey || id != approval.target.MeegleWorkItemID {
+		return ErrHumanApprovalRequired
+	}
+
+	return approval.consume(write)
+}
+
+func (approval *resolutionApproval) consume(write approvalWrite) error {
+	approval.mu.Lock()
+	defer approval.mu.Unlock()
+	if approval.closed || approval.ctx.Err() != nil || approval.used&write != 0 {
+		return ErrHumanApprovalRequired
+	}
+	approval.used |= write
+	return nil
+}

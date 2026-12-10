@@ -1,0 +1,167 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	_ "embed"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/JacobZyy/jtao-bridge/internal/config"
+	_ "modernc.org/sqlite"
+)
+
+//go:embed schema.sql
+var schema string
+
+type Store struct {
+	db *sql.DB
+}
+
+// Open opens a SQLite file. An empty path uses the configured database path.
+func Open(ctx context.Context, path string) (*Store, error) {
+	if path == "" {
+		var err error
+		path, err = config.DBPath()
+		if err != nil {
+			return nil, err
+		}
+	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve database path: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("create database directory for %q: %w", path, err)
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open database file %q: %w", path, err)
+	}
+	if err := file.Close(); err != nil {
+		return nil, fmt.Errorf("close database file %q: %w", path, err)
+	}
+
+	options := url.Values{
+		"mode":         {"rw"},
+		"_pragma":      {"busy_timeout(5000)", "foreign_keys(ON)"},
+		"_time_format": {"sqlite"},
+	}
+	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: options.Encode()}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, fmt.Errorf("open SQLite database %q: %w", path, err)
+	}
+	db.SetMaxOpenConns(1)
+	if err := initialize(ctx, db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("initialize SQLite database %q: %w", path, err)
+	}
+	return &Store{db: db}, nil
+}
+
+func initialize(ctx context.Context, db *sql.DB) error {
+	var mode string
+	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode = WAL").Scan(&mode); err != nil {
+		return fmt.Errorf("enable WAL mode: %w", err)
+	}
+	if mode != "wal" {
+		return fmt.Errorf("expected WAL journal mode, got %q", mode)
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, schema); err != nil {
+		return fmt.Errorf("create tables: %w", err)
+	}
+	return tx.Commit()
+}
+
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+type scanner interface {
+	Scan(...any) error
+}
+
+type queryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func queryAll[T any](ctx context.Context, db queryer, scan func(scanner) (T, error), query string, args ...any) ([]T, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	results := []T{}
+	for rows.Next() {
+		value, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, value)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func (s *Store) changedRows(ctx context.Context, statement string, args ...any) (int64, error) {
+	result, err := s.db.ExecContext(ctx, statement, args...)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+func (s *Store) execExisting(ctx context.Context, statement string, args ...any) error {
+	count, err := s.changedRows(ctx, statement, args...)
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+type jsonStrings []string
+
+func (values jsonStrings) Value() (driver.Value, error) {
+	data, err := json.Marshal(values)
+	return string(data), err
+}
+
+func (values *jsonStrings) Scan(src any) error {
+	text, ok := src.(string)
+	if !ok {
+		return fmt.Errorf("expected SQLite JSON text, got %T", src)
+	}
+	return json.Unmarshal([]byte(text), values)
+}
+
+func timestampOrNow(value time.Time) time.Time {
+	if value.IsZero() {
+		return time.Now().UTC()
+	}
+	return value.UTC()
+}
+
+func createTimestamps(createdAt, updatedAt time.Time) (time.Time, time.Time) {
+	createdAt = timestampOrNow(createdAt)
+	if updatedAt.IsZero() {
+		return createdAt, createdAt
+	}
+	return createdAt, updatedAt.UTC()
+}

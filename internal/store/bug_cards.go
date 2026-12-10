@@ -1,0 +1,247 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"time"
+)
+
+type SourceType string
+
+const (
+	SourceLarkIM SourceType = "lark_im"
+	SourceMeegle SourceType = "meegle"
+	SourceManual SourceType = "manual"
+)
+
+type ColumnStatus string
+
+const (
+	ColumnTriaging      ColumnStatus = "triaging"
+	ColumnFixing        ColumnStatus = "fixing"
+	ColumnNeedsHuman    ColumnStatus = "needs_human"
+	ColumnOutOfScope    ColumnStatus = "out_of_scope"
+	ColumnPendingVerify ColumnStatus = "pending_verify"
+	ColumnResolved      ColumnStatus = "resolved"
+)
+
+type BoundaryVerdict string
+
+const (
+	BoundaryFrontendLocal     BoundaryVerdict = "frontend_local"
+	BoundaryOutOfScopeBackend BoundaryVerdict = "out_of_scope_backend"
+	BoundaryNeedsHuman        BoundaryVerdict = "needs_human"
+	BoundaryUnknown           BoundaryVerdict = "unknown"
+)
+
+type ExternalSyncStatus string
+
+const (
+	SyncNotSynced  ExternalSyncStatus = "not_synced"
+	SyncInProgress ExternalSyncStatus = "syncing"
+	SyncSynced     ExternalSyncStatus = "synced"
+	SyncFailed     ExternalSyncStatus = "sync_failed"
+)
+
+// BugCard holds card data. ListBugWorkItemLinks returns its linked work items.
+type BugCard struct {
+	ID                    string             `json:"id"`
+	SourceType            SourceType         `json:"sourceType"`
+	SourceChatID          string             `json:"sourceChatId"`
+	SourceMessageID       string             `json:"sourceMessageId"`
+	MeegleProjectKey      string             `json:"meegleProjectKey"`
+	MeegleWorkItemID      string             `json:"meegleWorkItemId"`
+	MeegleURL             string             `json:"meegleUrl"`
+	Title                 string             `json:"title"`
+	Description           string             `json:"description"`
+	Reporter              string             `json:"reporter"`
+	ColumnStatus          ColumnStatus       `json:"columnStatus"`
+	BoundaryVerdict       BoundaryVerdict    `json:"boundaryVerdict"`
+	BoundaryReason        string             `json:"boundaryReason"`
+	TriageSummary         string             `json:"triageSummary"`
+	EvidenceRefs          []string           `json:"evidenceRefs"`
+	HandoffDraft          string             `json:"handoffDraft"`
+	DecisionQuestions     []string           `json:"decisionQuestions"`
+	VerifyGuide           string             `json:"verifyGuide"`
+	ResolutionReasonDraft string             `json:"resolutionReasonDraft"`
+	ResolutionReasonFinal string             `json:"resolutionReasonFinal"`
+	ExternalSyncStatus    ExternalSyncStatus `json:"externalSyncStatus"`
+	ExternalSyncError     string             `json:"externalSyncError"`
+	WorkspaceRoot         string             `json:"workspaceRoot"`
+	CreatedAt             time.Time          `json:"createdAt"`
+	UpdatedAt             time.Time          `json:"updatedAt"`
+}
+
+const cardFields = `source_type, source_chat_id, source_message_id,
+    meegle_project_key, meegle_work_item_id, meegle_url, title, description, reporter,
+    column_status, boundary_verdict, boundary_reason, triage_summary,
+    evidence_refs, handoff_draft, decision_questions, verify_guide,
+    resolution_reason_draft, resolution_reason_final, external_sync_status, external_sync_error, workspace_root`
+const cardPlaceholders = `?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?`
+const cardColumns = `id, ` + cardFields + `, created_at, updated_at`
+const insertCard = `INSERT INTO bug_cards (` + cardFields + `, created_at, updated_at, id)
+        VALUES (` + cardPlaceholders + `, ?, ?, ?)`
+const updateCard = `UPDATE bug_cards SET (` + cardFields + `, updated_at) = (` + cardPlaceholders + `, ?) WHERE id = ?`
+const mutableCardCondition = ` AND column_status <> ? AND external_sync_status <> ?`
+
+func (s *Store) CreateBugCard(ctx context.Context, card BugCard) error {
+	if card.ColumnStatus == "" {
+		card.ColumnStatus = ColumnTriaging
+	}
+	if card.BoundaryVerdict == "" {
+		card.BoundaryVerdict = BoundaryUnknown
+	}
+	if card.ExternalSyncStatus == "" {
+		card.ExternalSyncStatus = SyncNotSynced
+	}
+	createdAt, updatedAt := createTimestamps(card.CreatedAt, card.UpdatedAt)
+	_, err := s.db.ExecContext(ctx, insertCard, append(cardArgs(card), createdAt, updatedAt, card.ID)...)
+	return err
+}
+
+func (s *Store) GetBugCard(ctx context.Context, id string) (BugCard, error) {
+	return scanBugCard(s.db.QueryRowContext(ctx, `SELECT `+cardColumns+` FROM bug_cards WHERE id = ?`, id))
+}
+
+func (s *Store) GetBugCardByMeegleWorkItem(ctx context.Context, projectKey, workItemID string) (BugCard, error) {
+	return scanBugCard(s.db.QueryRowContext(ctx, `SELECT `+cardColumns+` FROM bug_cards
+        WHERE meegle_project_key = ? AND meegle_work_item_id = ?
+          AND meegle_project_key <> '' AND meegle_work_item_id <> ''`, projectKey, workItemID))
+}
+
+func (s *Store) ListBugCards(ctx context.Context) ([]BugCard, error) {
+	return queryAll(ctx, s.db, scanBugCard, `SELECT `+cardColumns+` FROM bug_cards ORDER BY created_at, id`)
+}
+
+// BugCardWithLinks is the board's read model, including an empty array for a card without links.
+type BugCardWithLinks struct {
+	BugCard
+	LinkedWorkItems []BugWorkItemLink `json:"linkedWorkItems"`
+}
+
+func (s *Store) ListBugCardsWithLinks(ctx context.Context) ([]BugCardWithLinks, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	cards, err := queryAll(ctx, tx, scanBugCard, `SELECT `+cardColumns+` FROM bug_cards ORDER BY created_at, id`)
+	if err != nil {
+		return nil, err
+	}
+	links, err := queryAll(ctx, tx, scanBugWorkItemLink, `SELECT `+linkColumns+` FROM bug_workitem_links ORDER BY bug_id, workspace_path, work_item_id`)
+	if err != nil {
+		return nil, err
+	}
+	byCard := make(map[string][]BugWorkItemLink)
+	for _, link := range links {
+		byCard[link.BugID] = append(byCard[link.BugID], link)
+	}
+	board := make([]BugCardWithLinks, 0, len(cards))
+	for _, card := range cards {
+		board = append(board, NewBugCardWithLinks(card, byCard[card.ID]))
+	}
+	return board, tx.Commit()
+}
+
+func NewBugCardWithLinks(card BugCard, links []BugWorkItemLink) BugCardWithLinks {
+	if card.EvidenceRefs == nil {
+		card.EvidenceRefs = []string{}
+	}
+	if card.DecisionQuestions == nil {
+		card.DecisionQuestions = []string{}
+	}
+	if links == nil {
+		links = []BugWorkItemLink{}
+	}
+	return BugCardWithLinks{BugCard: card, LinkedWorkItems: links}
+}
+
+// UpsertMeegleBugCard refreshes imported fields without overwriting local workflow state.
+func (s *Store) UpsertMeegleBugCard(ctx context.Context, card BugCard) (created, updated bool, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, false, err
+	}
+	defer tx.Rollback()
+	createdAt, updatedAt := createTimestamps(card.CreatedAt, card.UpdatedAt)
+	insert, err := tx.ExecContext(ctx, insertCard+`
+        ON CONFLICT (meegle_project_key, meegle_work_item_id)
+        WHERE meegle_project_key <> '' AND meegle_work_item_id <> '' DO NOTHING`,
+		append(cardArgs(card), createdAt, updatedAt, card.ID)...)
+	if err != nil {
+		return false, false, err
+	}
+	count, err := insert.RowsAffected()
+	if err != nil {
+		return false, false, err
+	}
+	if count != 0 {
+		return true, false, tx.Commit()
+	}
+	refresh, err := tx.ExecContext(ctx, `UPDATE bug_cards
+        SET title = ?, description = ?, reporter = ?, meegle_url = ?, updated_at = ?
+        WHERE meegle_project_key = ? AND meegle_work_item_id = ? AND source_type = 'meegle'
+          AND (title <> ? OR description <> ? OR reporter <> ? OR meegle_url <> ?)`,
+		card.Title, card.Description, card.Reporter, card.MeegleURL, updatedAt, card.MeegleProjectKey, card.MeegleWorkItemID,
+		card.Title, card.Description, card.Reporter, card.MeegleURL)
+	if err != nil {
+		return false, false, err
+	}
+	count, err = refresh.RowsAffected()
+	if err != nil {
+		return false, false, err
+	}
+	return false, count != 0, tx.Commit()
+}
+
+func (s *Store) UpdateBugCard(ctx context.Context, card BugCard) error {
+	return s.execExisting(ctx, updateCard,
+		append(cardArgs(card), time.Now().UTC(), card.ID)...)
+}
+
+// UpdateMutableBugCard keeps stale writes from other bridge processes from overwriting a resolution.
+func (s *Store) UpdateMutableBugCard(ctx context.Context, card BugCard) error {
+	return s.execExisting(ctx, updateCard+mutableCardCondition,
+		append(cardArgs(card), time.Now().UTC(), card.ID, ColumnResolved, SyncInProgress)...)
+}
+
+// StartBugResolution claims a card before an approved write can reach Meegle or Feishu.
+func (s *Store) StartBugResolution(ctx context.Context, id string) error {
+	return s.execExisting(ctx, `UPDATE bug_cards SET external_sync_status = ?, external_sync_error = '', updated_at = ?
+        WHERE id = ?`+mutableCardCondition, SyncInProgress, time.Now().UTC(), id, ColumnResolved, SyncInProgress)
+}
+
+func (s *Store) FinishBugResolution(ctx context.Context, card BugCard) error {
+	return s.execExisting(ctx, `UPDATE bug_cards
+        SET column_status = ?, external_sync_status = ?, external_sync_error = ?, resolution_reason_final = ?, updated_at = ?
+        WHERE id = ? AND external_sync_status = ?`,
+		ColumnResolved, card.ExternalSyncStatus, card.ExternalSyncError, card.ResolutionReasonFinal, time.Now().UTC(), card.ID, SyncInProgress)
+}
+
+func (s *Store) DeleteBugCard(ctx context.Context, id string) error {
+	return s.execExisting(ctx, `DELETE FROM bug_cards WHERE id = ?`, id)
+}
+
+func cardArgs(card BugCard) []any {
+	return []any{
+		card.SourceType, card.SourceChatID, card.SourceMessageID,
+		card.MeegleProjectKey, card.MeegleWorkItemID, card.MeegleURL, card.Title, card.Description, card.Reporter,
+		card.ColumnStatus, card.BoundaryVerdict, card.BoundaryReason, card.TriageSummary,
+		jsonStrings(card.EvidenceRefs), card.HandoffDraft, jsonStrings(card.DecisionQuestions), card.VerifyGuide,
+		card.ResolutionReasonDraft, card.ResolutionReasonFinal, card.ExternalSyncStatus, card.ExternalSyncError, card.WorkspaceRoot,
+	}
+}
+
+func scanBugCard(row scanner) (BugCard, error) {
+	var card BugCard
+	err := row.Scan(&card.ID, &card.SourceType, &card.SourceChatID, &card.SourceMessageID,
+		&card.MeegleProjectKey, &card.MeegleWorkItemID, &card.MeegleURL, &card.Title, &card.Description, &card.Reporter,
+		&card.ColumnStatus, &card.BoundaryVerdict, &card.BoundaryReason, &card.TriageSummary,
+		(*jsonStrings)(&card.EvidenceRefs), &card.HandoffDraft, (*jsonStrings)(&card.DecisionQuestions), &card.VerifyGuide,
+		&card.ResolutionReasonDraft, &card.ResolutionReasonFinal, &card.ExternalSyncStatus, &card.ExternalSyncError, &card.WorkspaceRoot,
+		&card.CreatedAt, &card.UpdatedAt)
+	card.CreatedAt = card.CreatedAt.UTC()
+	card.UpdatedAt = card.UpdatedAt.UTC()
+	return card, err
+}

@@ -1,0 +1,127 @@
+package larkws
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	lark "github.com/larksuite/oapi-sdk-go/v3"
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
+	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
+	sdkws "github.com/larksuite/oapi-sdk-go/v3/ws"
+
+	"github.com/JacobZyy/jtao-bridge/internal/gateway"
+)
+
+type Connection interface {
+	Start(context.Context) error
+}
+
+type ConnectionFactory func(events *dispatcher.EventDispatcher, onReady func()) Connection
+
+type IMClient interface {
+	Reply(context.Context, *larkim.ReplyMessageReq, ...larkcore.RequestOptionFunc) (*larkim.ReplyMessageResp, error)
+}
+
+type Adapter struct {
+	connect  ConnectionFactory
+	messages IMClient
+}
+
+var _ gateway.ChannelAdapter = (*Adapter)(nil)
+
+func New(appID, appSecret string) (*Adapter, error) {
+	if appID == "" || appSecret == "" {
+		return nil, errors.New("Feishu app ID and secret are required for sdk_ws")
+	}
+	client := lark.NewClient(appID, appSecret)
+	return NewWithClients(func(events *dispatcher.EventDispatcher, onReady func()) Connection {
+		return sdkws.NewClient(appID, appSecret, sdkws.WithEventHandler(events), sdkws.WithOnReady(onReady))
+	}, client.Im.Message), nil
+}
+
+func NewWithClients(connect ConnectionFactory, messages IMClient) *Adapter {
+	return &Adapter{connect: connect, messages: messages}
+}
+
+func (a *Adapter) Listen(ctx context.Context, onReady func(), handle gateway.EventHandler) error {
+	events := dispatcher.NewEventDispatcher("", "").OnP2MessageReceiveV1(func(ctx context.Context, raw *larkim.P2MessageReceiveV1) error {
+		event, err := decodeMessage(raw)
+		if err != nil {
+			return err
+		}
+		return handle(ctx, event)
+	})
+	// The SDK owns reconnect and shutdown. Each listener run needs a fresh client.
+	if err := a.connect(events, onReady).Start(ctx); err != nil {
+		return fmt.Errorf("Feishu WebSocket listener: %w", err)
+	}
+	return nil
+}
+
+func (a *Adapter) Reply(ctx context.Context, approval *gateway.HumanApprovalToken, messageID, text string) error {
+	if err := approval.AuthorizeFeishuReply(messageID); err != nil {
+		return err
+	}
+	content, _ := json.Marshal(map[string]string{"text": text})
+	req := larkim.NewReplyMessageReqBuilder().MessageId(messageID).Body(
+		larkim.NewReplyMessageReqBodyBuilder().MsgType("text").Content(string(content)).Build(),
+	).Build()
+	result, err := a.messages.Reply(ctx, req)
+	if err != nil {
+		return fmt.Errorf("Feishu IM reply: %w", err)
+	}
+	if result == nil {
+		return errors.New("Feishu IM reply returned no result")
+	}
+	if !result.Success() {
+		return fmt.Errorf("Feishu IM reply failed (%d): %s", result.Code, result.Msg)
+	}
+	return nil
+}
+
+func decodeMessage(raw *larkim.P2MessageReceiveV1) (gateway.InboundEvent, error) {
+	if raw == nil || raw.Event == nil || raw.Event.Message == nil {
+		return gateway.InboundEvent{}, errors.New("Feishu message event has no message")
+	}
+	message := raw.Event.Message
+	// Store the event body without the SDK envelope, which can contain a verification token.
+	payload, err := json.Marshal(raw.Event)
+	if err != nil {
+		return gateway.InboundEvent{}, fmt.Errorf("encode Feishu message event: %w", err)
+	}
+	event := gateway.InboundEvent{
+		Channel:     gateway.ChannelLarkIM,
+		ChatID:      larkcore.StringValue(message.ChatId),
+		ChatType:    gateway.ChatType(larkcore.StringValue(message.ChatType)),
+		MessageID:   larkcore.StringValue(message.MessageId),
+		MessageType: larkcore.StringValue(message.MessageType),
+		Content:     larkcore.StringValue(message.Content),
+		Payload:     payload,
+	}
+	if base := raw.EventV2Base; base != nil && base.Header != nil {
+		event.EventID = base.Header.EventID
+	}
+	if sender := raw.Event.Sender; sender != nil && sender.SenderId != nil {
+		event.SenderOpenID = larkcore.StringValue(sender.SenderId.OpenId)
+	}
+	for _, mention := range message.Mentions {
+		if mention != nil && mention.Id != nil {
+			if id := larkcore.StringValue(mention.Id.OpenId); id != "" {
+				event.MentionOpenIDs = append(event.MentionOpenIDs, id)
+			}
+		}
+	}
+	if event.MessageType == "text" {
+		var body struct {
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal([]byte(event.Content), &body); err != nil {
+			return gateway.InboundEvent{}, fmt.Errorf("decode Feishu text message: %w", err)
+		}
+		event.Content = body.Text
+	}
+	return event, nil
+}

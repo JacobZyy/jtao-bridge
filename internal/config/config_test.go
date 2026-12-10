@@ -1,0 +1,188 @@
+package config
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestPaths(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("JTAO_BRIDGE_CONFIG", "")
+	t.Setenv("JTAO_BRIDGE_DB", "")
+
+	for _, tc := range []struct {
+		env      string
+		filename string
+		path     func() (string, error)
+	}{
+		{"JTAO_BRIDGE_CONFIG", "config.json", ConfigPath},
+		{"JTAO_BRIDGE_DB", "bridge.db", DBPath},
+	} {
+		t.Run(tc.env, func(t *testing.T) {
+			want := filepath.Join(home, ".jtao-bridge", tc.filename)
+			if got, err := tc.path(); err != nil || got != want {
+				t.Fatalf("default path = %q, %v, want %q", got, err, want)
+			}
+			override := filepath.Join(home, "override", tc.filename)
+			t.Setenv(tc.env, override)
+			if got, err := tc.path(); err != nil || got != override {
+				t.Fatalf("override path = %q, %v, want %q", got, err, override)
+			}
+		})
+	}
+}
+
+func TestLoadAndSave(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("JTAO_BRIDGE_CONFIG", "")
+
+	want := Default()
+	want.ChannelMode = ChannelModeSDKWS
+	want.OwnerOpenID = "ou_owner"
+	want.AllowedChatIDs = []string{"oc_team"}
+	want.BotEnabled = true
+	want.AutoDispatchFix = true
+	want.Projects = []BugProjectConfig{testProject(filepath.Join(home, "repo"))}
+	if err := Save(want); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(home, ".jtao-bridge", "config.json")
+	file, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && file.Mode().Perm() != 0o600 {
+		t.Fatalf("config permissions = %v, want 0600", file.Mode().Perm())
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{`"ownerOpenId"`, `"allowedChatIds"`, `"channelMode"`, `"meegleProjectKey"`, `"feishuChatIds"`} {
+		if !strings.Contains(string(data), field) {
+			t.Errorf("config is missing JSON field %s", field)
+		}
+	}
+	assertLoaded(t, want)
+
+	invalid := want
+	invalid.OwnerOpenID = ""
+	if err := Save(invalid); err == nil {
+		t.Fatal("saved enabled bot without an owner")
+	}
+	assertLoaded(t, want)
+
+	want.BotEnabled = false
+	if err := Save(want); err != nil {
+		t.Fatal(err)
+	}
+	assertLoaded(t, want)
+}
+
+func TestLoadFromOverride(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "override.json")
+	t.Setenv("JTAO_BRIDGE_CONFIG", path)
+	if _, err := Load(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Load() error = %v, want os.ErrNotExist", err)
+	}
+	if err := os.WriteFile(path, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertLoaded(t, Default())
+	for _, tc := range []struct {
+		data  string
+		error string
+	}{
+		{`null`, "JSON object"},
+		{`{} {}`, "decode config"},
+		{`{"allowedChatIds":"oc_team"}`, "decode config"},
+		{`{"channelMode":"unsupported"}`, "channelMode"},
+		{`{"botEnabled":true}`, "ownerOpenId"},
+	} {
+		if err := os.WriteFile(path, []byte(tc.data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), tc.error) {
+			t.Errorf("Load(%s) error = %v, want %q", tc.data, err, tc.error)
+		}
+	}
+	if err := Save(Default()); err != nil {
+		t.Fatal(err)
+	}
+	assertLoaded(t, Default())
+}
+
+func TestValidate(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "repo")
+	for _, tc := range []struct {
+		field  string
+		change func(*Config)
+	}{
+		{"ownerOpenId", func(c *Config) { c.OwnerOpenID = " ou_owner" }},
+		{"allowedChatIds", func(c *Config) { c.AllowedChatIDs = []string{" "} }},
+		{"id is required", func(c *Config) { c.Projects[0].ID = "" }},
+		{"name is required", func(c *Config) { c.Projects[0].Name = "" }},
+		{"meegleProjectKey", func(c *Config) { c.Projects[0].MeegleProjectKey = "" }},
+		{"workspaceRoot", func(c *Config) { c.Projects[0].WorkspaceRoot = "relative/repo" }},
+		{"repoRole", func(c *Config) { c.Projects[0].RepoRole = "unknown" }},
+		{"deliveryMode", func(c *Config) { c.Projects[0].DeliveryMode = "unknown" }},
+		{"feishuChatIds", func(c *Config) { c.Projects[0].FeishuChatIDs = []string{" oc_team"} }},
+		{"ownedPaths", func(c *Config) { c.Projects[0].OwnedPaths = []string{"../other-repo"} }},
+		{"apiClientPaths", func(c *Config) { c.Projects[0].APIClientPaths = []string{root} }},
+		{"duplicate project id", func(c *Config) { c.Projects = append(c.Projects, c.Projects[0]) }},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			cfg := Default()
+			cfg.Projects = []BugProjectConfig{testProject(root)}
+			tc.change(&cfg)
+			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), tc.field) {
+				t.Fatalf("Validate() error = %v, want %q", err, tc.field)
+			}
+		})
+	}
+	cfg := Default()
+	cfg.BotEnabled = true
+	cfg.OwnerOpenID = "ou_owner"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid owner-only bot: %v", err)
+	}
+}
+
+func testProject(root string) BugProjectConfig {
+	return BugProjectConfig{
+		ID:                    "frontend",
+		Name:                  "Frontend",
+		MeegleProjectKey:      "frontend_key",
+		FeishuChatIDs:         []string{"oc_project"},
+		WorkspaceRoot:         root,
+		RepoRole:              RepoRoleFrontend,
+		OwnedPaths:            []string{"src/"},
+		APIClientPaths:        []string{"src/api/"},
+		DeliveryMode:          DeliveryModeLocalOnly,
+		MeegleBugType:         "issue",
+		MeegleResolveFieldKey: "resolution_reason",
+		MeegleRoleHints:       []string{"Web UI"},
+		Enabled:               true,
+	}
+}
+
+func assertLoaded(t *testing.T, want Config) {
+	t.Helper()
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Load() = %#v, want %#v", got, want)
+	}
+}

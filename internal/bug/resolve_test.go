@@ -1,0 +1,241 @@
+package bug
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/JacobZyy/jtao-bridge/internal/channel/meegle"
+	"github.com/JacobZyy/jtao-bridge/internal/gateway"
+	"github.com/JacobZyy/jtao-bridge/internal/store"
+)
+
+type commandFunc func(context.Context, string, ...string) ([]byte, []byte, error)
+
+func (f commandFunc) Run(ctx context.Context, bin string, args ...string) ([]byte, []byte, error) {
+	return f(ctx, bin, args...)
+}
+
+type replyFunc func(context.Context, *gateway.HumanApprovalToken, string, string) error
+
+func (f replyFunc) Reply(ctx context.Context, token *gateway.HumanApprovalToken, id, text string) error {
+	if err := token.AuthorizeFeishuReply(id); err != nil {
+		return err
+	}
+	return f(ctx, token, id, text)
+}
+
+func TestResolveBugBackfillsAndTransitionsWithOptionalReply(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		transitionID string
+		reply        bool
+		wantCalls    []string
+	}{
+		{"state transition without reply", "42", false, []string{"workitem update", "workflow transition-state"}},
+		{"node confirmation and reply", "node:verified", true, []string{"workitem update", "workflow transition", "reply"}},
+		{"discover exact resolution state", "", false, []string{"workflow list-state-transitions", "workitem update", "workflow transition-state"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, cfg := engineFixture(t, false, nil, nil)
+			card := addCard(t, engine, cfg, store.ColumnPendingVerify)
+			card.MeegleWorkItemID = "98765"
+			card.ResolutionReasonDraft = "A draft awaiting review."
+			if err := engine.db.UpdateBugCard(t.Context(), card); err != nil {
+				t.Fatal(err)
+			}
+			req := ResolveRequest{BugID: card.ID, TransitionID: tc.transitionID, ResolutionReason: "Verified on the checkout page.", ReplyInChat: tc.reply}
+			var calls []string
+			client := meegle.New("meegle-test", commandFunc(func(ctx context.Context, bin string, args ...string) ([]byte, []byte, error) {
+				if bin != "meegle-test" || !slices.Equal(args[2:6], []string{"--format", "json", "--envelope", "--params"}) {
+					t.Fatalf("unexpected Meegle command: %s %v", bin, args)
+				}
+				operation := strings.Join(args[:2], " ")
+				calls = append(calls, operation)
+				var params struct {
+					meegle.WorkItemRef
+					Fields       []meegle.FieldUpdate `json:"fields"`
+					TransitionID string               `json:"transition_id"`
+					NodeID       string               `json:"node_id"`
+					Action       string               `json:"action"`
+					WorkItemType string               `json:"work_item_type"`
+				}
+				if err := json.Unmarshal([]byte(args[6]), &params); err != nil || params.ProjectKey != "web_project" || params.WorkItemID != card.MeegleWorkItemID {
+					t.Fatalf("wrong Meegle target: %+v (%v)", params, err)
+				}
+				switch operation {
+				case "workflow list-state-transitions":
+					if params.WorkItemType != "issue" {
+						t.Fatalf("transition discovery type = %q", params.WorkItemType)
+					}
+					return []byte(`{"data":{"list":[{"transition_id":"2","to_status_name":"In progress"},{"transition_id":9007199254740993,"to_status":{"name":"已解决"}}]}}`), nil, nil
+				case "workitem update":
+					want := meegle.FieldUpdate{FieldKey: "field_resolution", FieldValue: req.ResolutionReason}
+					if len(params.Fields) != 1 || params.Fields[0] != want {
+						t.Fatalf("reason was not backfilled: %+v", params.Fields)
+					}
+				case "workflow transition":
+					if params.NodeID != "verified" || params.Action != "confirm" {
+						t.Fatalf("node confirmation: %+v", params)
+					}
+				case "workflow transition-state":
+					want := tc.transitionID
+					if want == "" {
+						want = "9007199254740993"
+					}
+					if params.TransitionID != want {
+						t.Fatalf("state transition = %q, want %q", params.TransitionID, want)
+					}
+				default:
+					t.Fatalf("unexpected operation %q", operation)
+				}
+				saved, err := engine.db.GetBugCard(ctx, req.BugID)
+				if err != nil || saved.ExternalSyncStatus != store.SyncInProgress {
+					t.Fatalf("external write without persisted sync claim: %+v (%v)", saved, err)
+				}
+				return []byte(`{"data":{}}`), nil, nil
+			}))
+			chat := replyFunc(func(_ context.Context, _ *gateway.HumanApprovalToken, id, text string) error {
+				calls = append(calls, "reply")
+				if id != "om_bug" || text != "Resolved\n"+req.ResolutionReason {
+					t.Fatalf("wrong reply: %q %q", id, text)
+				}
+				return nil
+			})
+			resolver := NewResolver(engine, client, chat)
+			target, err := resolver.ResolutionTarget(t.Context(), req)
+			if err != nil || target.BugID != card.ID || (target.ReplyMessageID != "") != tc.reply {
+				t.Fatalf("resolution target = %+v (%v)", target, err)
+			}
+			httpReq := httptest.NewRequest("POST", "/api/bugs/resolve", nil).WithContext(t.Context())
+			err = gateway.WithHTTPResolution(httpReq, target, func(token *gateway.HumanApprovalToken) error {
+				card, err = resolver.ResolveBug(t.Context(), req, token)
+				return err
+			})
+			if err != nil || card.ColumnStatus != store.ColumnResolved || card.ExternalSyncStatus != store.SyncSynced ||
+				card.ResolutionReasonFinal != req.ResolutionReason || card.ResolutionReasonDraft != "A draft awaiting review." {
+				t.Fatalf("resolved card = %+v (%v)", card, err)
+			}
+			if !slices.Equal(calls, tc.wantCalls) {
+				t.Fatalf("calls = %v, want %v", calls, tc.wantCalls)
+			}
+			if _, err := engine.MoveBug(t.Context(), MoveRequest{BugID: card.ID, TargetColumn: store.ColumnTriaging}); !errors.Is(err, ErrInvalidTransition) {
+				t.Fatalf("resolved card was mutable: %v", err)
+			}
+		})
+	}
+}
+
+func TestResolveRequiresApprovalForLocalCardsAndBindsReplyChoice(t *testing.T) {
+	engine, cfg := engineFixture(t, false, nil, nil)
+	card := addCard(t, engine, cfg, store.ColumnPendingVerify)
+	resolver := NewResolver(engine, nil, nil)
+	req := ResolveRequest{BugID: card.ID, ResolutionReason: "Verified"}
+	if _, err := resolver.ResolveBug(t.Context(), req, nil); !errors.Is(err, gateway.ErrHumanApprovalRequired) {
+		t.Fatalf("unconfirmed resolution = %v", err)
+	}
+	if err := gateway.WithCLIResolution(t.Context(), true, gateway.ResolutionTarget{BugID: "another-bug"}, func(token *gateway.HumanApprovalToken) error {
+		_, err := resolver.ResolveBug(t.Context(), req, token)
+		return err
+	}); !errors.Is(err, gateway.ErrHumanApprovalRequired) {
+		t.Fatalf("wrong approval target = %v", err)
+	}
+	target, err := resolver.ResolutionTarget(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gateway.WithCLIResolution(t.Context(), true, target, func(token *gateway.HumanApprovalToken) error {
+		optedIn := req
+		optedIn.ReplyInChat = true
+		_, err := resolver.ResolveBug(t.Context(), optedIn, token)
+		return err
+	}); !errors.Is(err, gateway.ErrHumanApprovalRequired) {
+		t.Fatalf("unapproved reply choice = %v", err)
+	}
+	if got := onlyCard(t, engine); got.ColumnStatus != store.ColumnPendingVerify {
+		t.Fatalf("approval denial changed the card: %+v", got)
+	}
+	if card, err := approvedResolve(t, resolver, req); err != nil || card.ColumnStatus != store.ColumnResolved {
+		t.Fatalf("local-only approval = %+v (%v)", card, err)
+	}
+}
+
+func TestResolveAmbiguousTransitionLeavesBugOpen(t *testing.T) {
+	engine, cfg := engineFixture(t, false, nil, nil)
+	card := addCard(t, engine, cfg, store.ColumnPendingVerify)
+	card.MeegleWorkItemID = "5"
+	if err := engine.db.UpdateBugCard(t.Context(), card); err != nil {
+		t.Fatal(err)
+	}
+	client := meegle.New("", commandFunc(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		if args[1] != "list-state-transitions" {
+			t.Fatalf("unexpected write: %v", args)
+		}
+		return []byte(`{"data":{"transitions":[{"transition_id":"a","to_status_name":"Resolved"},{"transition_id":"b","to_status_name":"Closed"}]}}`), nil, nil
+	}))
+	_, err := approvedResolve(t, NewResolver(engine, client, nil), ResolveRequest{BugID: card.ID, ResolutionReason: "Verified"})
+	if !errors.Is(err, ErrInvalidResolution) {
+		t.Fatalf("ambiguous transition = %v", err)
+	}
+	got := onlyCard(t, engine)
+	if got.ColumnStatus != store.ColumnPendingVerify || got.ExternalSyncStatus != store.SyncNotSynced {
+		t.Fatalf("ambiguous transition modified card: %+v", got)
+	}
+}
+
+func TestResolveRecordsExternalFailureAndDoesNotRepeatWrites(t *testing.T) {
+	for _, failed := range []string{"update", "transition-state", "reply"} {
+		t.Run(failed, func(t *testing.T) {
+			engine, cfg := engineFixture(t, false, nil, nil)
+			card := addCard(t, engine, cfg, store.ColumnPendingVerify)
+			card.MeegleWorkItemID = "5"
+			if err := engine.db.UpdateBugCard(t.Context(), card); err != nil {
+				t.Fatal(err)
+			}
+			failure := errors.New("transport failed")
+			var calls []string
+			client := meegle.New("", commandFunc(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+				calls = append(calls, args[1])
+				if args[1] == failed {
+					return nil, nil, failure
+				}
+				return []byte(`{"data":{}}`), nil, nil
+			}))
+			resolver := NewResolver(engine, client, replyFunc(func(context.Context, *gateway.HumanApprovalToken, string, string) error {
+				calls = append(calls, "reply")
+				return failure
+			}))
+			req := ResolveRequest{BugID: card.ID, TransitionID: "42", ResolutionReason: "Verified", ReplyInChat: true}
+			got, err := approvedResolve(t, resolver, req)
+			want := []string{"update", "transition-state", "reply"}
+			if !slices.Equal(calls, want[:slices.Index(want, failed)+1]) || !errors.Is(err, failure) ||
+				got.ColumnStatus != store.ColumnResolved || got.ExternalSyncStatus != store.SyncFailed ||
+				!strings.Contains(got.ExternalSyncError, "transport failed") || got.ResolutionReasonFinal != req.ResolutionReason {
+				t.Fatalf("after %s failure: %+v (%v), calls %v", failed, got, err, calls)
+			}
+			before := len(calls)
+			if _, err := approvedResolve(t, resolver, req); !errors.Is(err, ErrInvalidTransition) || len(calls) != before {
+				t.Fatalf("repeated resolution = %v, calls %v", err, calls)
+			}
+		})
+	}
+}
+
+func approvedResolve(t *testing.T, resolver *Resolver, req ResolveRequest) (store.BugCard, error) {
+	t.Helper()
+	target, err := resolver.ResolutionTarget(t.Context(), req)
+	if err != nil {
+		return store.BugCard{}, err
+	}
+	var card store.BugCard
+	err = gateway.WithCLIResolution(t.Context(), true, target, func(token *gateway.HumanApprovalToken) error {
+		var resolveErr error
+		card, resolveErr = resolver.ResolveBug(t.Context(), req, token)
+		return resolveErr
+	})
+	return card, err
+}

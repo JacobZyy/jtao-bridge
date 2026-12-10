@@ -1,0 +1,105 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/spf13/cobra"
+
+	"github.com/JacobZyy/jtao-bridge/internal/bug"
+	"github.com/JacobZyy/jtao-bridge/internal/gateway"
+	"github.com/JacobZyy/jtao-bridge/internal/server"
+	"github.com/JacobZyy/jtao-bridge/internal/store"
+)
+
+func newBugCommand() *cobra.Command {
+	group := &cobra.Command{Use: "bug", Short: "Inspect and manage the bug board"}
+	var syncRequest bug.SyncRequest
+	sync := &cobra.Command{
+		Use: "sync", Short: "Import bugs from enabled Meegle projects", Args: cobra.NoArgs,
+		RunE: withBridge(func(cmd *cobra.Command, _ []string, bridge *server.Bridge) error {
+			result, err := bridge.Sync(cmd.Context(), syncRequest)
+			if err != nil {
+				return err
+			}
+			if err := printJSON(cmd, result); err != nil {
+				return err
+			}
+			if len(result.Summary.Errors) != 0 {
+				return errors.New("Meegle sync failed for one or more projects")
+			}
+			return nil
+		}),
+	}
+	sync.Flags().StringVar(&syncRequest.ProjectID, "project-id", "", "Sync one enabled project")
+	var extraContext string
+	triage := &cobra.Command{
+		Use: "triage BUG_ID", Short: "Re-run boundary classification", Args: cobra.ExactArgs(1),
+		RunE: withBridge(func(cmd *cobra.Command, args []string, bridge *server.Bridge) error {
+			card, err := bridge.Triage(cmd.Context(), bug.TriageRequest{BugID: args[0], ExtraContext: extraContext})
+			if err != nil {
+				return err
+			}
+			// A Solo run launched by this one-shot command needs the process to stay alive.
+			defer bridge.WaitForRuns()
+			return printJSON(cmd, card)
+		}),
+	}
+	triage.Flags().StringVar(&extraContext, "extra-context", "", "Additional context for boundary classification")
+	group.AddCommand(sync, triage, newResolveCommand(), &cobra.Command{
+		Use: "list", Short: "List local bug cards", Args: cobra.NoArgs,
+		RunE: withBridge(func(cmd *cobra.Command, _ []string, bridge *server.Bridge) error {
+			cards, err := bridge.ListBugs(cmd.Context())
+			if err != nil {
+				return err
+			}
+			return printJSON(cmd, cards)
+		}),
+	})
+	return group
+}
+
+func newResolveCommand() *cobra.Command {
+	var req bug.ResolveRequest
+	var yes bool
+	cmd := &cobra.Command{
+		Use: "resolve BUG_ID", Short: "Resolve a bug and sync its confirmed resolution", Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if !yes {
+				return fmt.Errorf("%w: bug resolve requires --yes", gateway.ErrHumanApprovalRequired)
+			}
+			return withBridge(func(cmd *cobra.Command, args []string, bridge *server.Bridge) error {
+				req.BugID = args[0]
+				return resolve(cmd, bridge, req, yes)
+			})(cmd, args)
+		},
+	}
+	cmd.Flags().StringVar(&req.ResolutionReason, "reason", "", "Confirmed resolution reason")
+	cmd.Flags().StringVar(&req.TransitionID, "transition-id", "", "Meegle transition ID or node:<ID>")
+	cmd.Flags().BoolVar(&req.ReplyInChat, "reply-in-chat", false, "Reply to the original Feishu message")
+	cmd.Flags().BoolVar(&yes, "yes", false, "Confirm the resolution and its external writes")
+	return cmd
+}
+
+func resolve(cmd *cobra.Command, bridge *server.Bridge, req bug.ResolveRequest, yes bool) error {
+	ctx := cmd.Context()
+	resolver := bridge.Resolver()
+	target, err := resolver.ResolutionTarget(ctx, req)
+	if err != nil {
+		return err
+	}
+	var card store.BugCard
+	resolveErr := gateway.WithCLIResolution(ctx, yes, target, func(approval *gateway.HumanApprovalToken) error {
+		var err error
+		card, err = resolver.ResolveBug(ctx, req, approval)
+		return err
+	})
+	if resolveErr != nil && !errors.Is(resolveErr, bug.ErrResolutionSyncFailed) {
+		return resolveErr
+	}
+	result, err := bridge.CardWithLinks(ctx, card)
+	if err != nil {
+		return errors.Join(resolveErr, err)
+	}
+	return errors.Join(resolveErr, printJSON(cmd, result))
+}

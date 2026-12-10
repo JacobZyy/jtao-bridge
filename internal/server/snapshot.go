@@ -1,0 +1,191 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"os/exec"
+	"slices"
+	"time"
+
+	"github.com/JacobZyy/jtao-bridge/internal/bug"
+	"github.com/JacobZyy/jtao-bridge/internal/config"
+	"github.com/JacobZyy/jtao-bridge/internal/store"
+)
+
+type Health struct {
+	OK      bool         `json:"ok"`
+	Version string       `json:"version"`
+	Lark    LarkHealth   `json:"lark"`
+	Meegle  MeegleHealth `json:"meegle"`
+	Jtao    JtaoHealth   `json:"jtao"`
+}
+
+type LarkHealth struct {
+	Mode      config.ChannelMode `json:"mode"`
+	Connected bool               `json:"connected"`
+	Ready     bool               `json:"ready"`
+	Error     string             `json:"error"`
+}
+
+type MeegleHealth struct {
+	Authenticated bool   `json:"authenticated"`
+	LastSyncAt    string `json:"lastSyncAt"`
+	Error         string `json:"error"`
+}
+
+type JtaoHealth struct {
+	Available  bool   `json:"available"`
+	BinaryPath string `json:"binaryPath"`
+}
+
+func (b *Bridge) Health(ctx context.Context) Health {
+	b.mu.Lock()
+	lark := b.lark
+	b.mu.Unlock()
+	meegle := b.meegleHealth(ctx)
+	lastSync, err := b.db.LatestAuditLog(ctx, bug.SyncAuditAction)
+	if err == nil {
+		meegle.LastSyncAt = lastSync.CreatedAt.Format(time.RFC3339Nano)
+		if meegle.Error == "" {
+			meegle.Error = lastSync.Details
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) && meegle.Error == "" {
+		meegle.Error = err.Error()
+	}
+	path, err := exec.LookPath("jtao")
+	return Health{
+		OK: true, Version: Version, Lark: lark, Meegle: meegle,
+		Jtao: JtaoHealth{Available: err == nil, BinaryPath: path},
+	}
+}
+
+func (b *Bridge) meegleHealth(ctx context.Context) MeegleHealth {
+	b.authMu.Lock()
+	defer b.authMu.Unlock()
+	if time.Since(b.authChecked) < 15*time.Second || ctx.Err() != nil {
+		return b.auth
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	status, err := b.meegle.AuthStatus(probeCtx)
+	if ctx.Err() != nil {
+		return b.auth
+	}
+	b.auth = MeegleHealth{Authenticated: status.Authenticated}
+	if err != nil {
+		b.auth.Error = err.Error()
+	}
+	b.authChecked = time.Now()
+	return b.auth
+}
+
+type BugCounts struct {
+	Total         int `json:"total"`
+	Triaging      int `json:"triaging"`
+	Fixing        int `json:"fixing"`
+	NeedsHuman    int `json:"needsHuman"`
+	OutOfScope    int `json:"outOfScope"`
+	PendingVerify int `json:"pendingVerify"`
+	Resolved      int `json:"resolved"`
+}
+
+type BugOverviewSnapshot struct {
+	GeneratedAt time.Time                 `json:"generatedAt"`
+	Health      Health                    `json:"health"`
+	Counts      BugCounts                 `json:"counts"`
+	Projects    []config.BugProjectConfig `json:"projects"`
+	Cards       []store.BugCardWithLinks  `json:"cards"`
+}
+
+func (b *Bridge) ListBugs(ctx context.Context) ([]store.BugCardWithLinks, error) {
+	return b.db.ListBugCardsWithLinks(ctx)
+}
+
+func (b *Bridge) Overview(ctx context.Context) (BugOverviewSnapshot, error) {
+	cards, err := b.ListBugs(ctx)
+	if err != nil {
+		return BugOverviewSnapshot{}, err
+	}
+	counts := BugCounts{Total: len(cards)}
+	for _, card := range cards {
+		switch card.ColumnStatus {
+		case store.ColumnTriaging:
+			counts.Triaging++
+		case store.ColumnFixing:
+			counts.Fixing++
+		case store.ColumnNeedsHuman:
+			counts.NeedsHuman++
+		case store.ColumnOutOfScope:
+			counts.OutOfScope++
+		case store.ColumnPendingVerify:
+			counts.PendingVerify++
+		case store.ColumnResolved:
+			counts.Resolved++
+		}
+	}
+	return BugOverviewSnapshot{
+		GeneratedAt: time.Now().UTC(), Health: b.Health(ctx), Counts: counts, Projects: wireConfig(b.currentConfig()).Projects, Cards: cards,
+	}, nil
+}
+
+type SyncResult struct {
+	Summary  bug.SyncSummary     `json:"summary"`
+	Snapshot BugOverviewSnapshot `json:"snapshot"`
+}
+
+func (b *Bridge) Sync(ctx context.Context, req bug.SyncRequest) (SyncResult, error) {
+	defer b.notify()
+	summary, err := b.engine.SyncMeegle(ctx, req, b.meegle)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	snapshot, err := b.Overview(ctx)
+	return SyncResult{Summary: summary, Snapshot: snapshot}, err
+}
+
+func (b *Bridge) Triage(ctx context.Context, req bug.TriageRequest) (store.BugCardWithLinks, error) {
+	defer b.notify()
+	card, err := b.engine.Triage(ctx, req)
+	if err != nil {
+		return store.BugCardWithLinks{}, err
+	}
+	return b.CardWithLinks(ctx, card)
+}
+
+func (b *Bridge) DispatchFix(ctx context.Context, req bug.DispatchRequest) (store.BugCardWithLinks, error) {
+	defer b.notify()
+	card, err := b.engine.DispatchFix(ctx, req)
+	if err != nil {
+		return store.BugCardWithLinks{}, err
+	}
+	return b.CardWithLinks(ctx, card)
+}
+
+func (b *Bridge) CardWithLinks(ctx context.Context, card store.BugCard) (store.BugCardWithLinks, error) {
+	links, err := b.db.ListBugWorkItemLinks(ctx, card.ID)
+	return store.NewBugCardWithLinks(card, links), err
+}
+
+func wireConfig(cfg config.Config) config.Config {
+	if cfg.AllowedChatIDs == nil {
+		cfg.AllowedChatIDs = []string{}
+	}
+	if cfg.Projects == nil {
+		cfg.Projects = []config.BugProjectConfig{}
+	}
+	cfg.Projects = slices.Clone(cfg.Projects)
+	for i := range cfg.Projects {
+		project := &cfg.Projects[i]
+		if project.FeishuChatIDs == nil {
+			project.FeishuChatIDs = []string{}
+		}
+		if project.OwnedPaths == nil {
+			project.OwnedPaths = []string{}
+		}
+		if project.APIClientPaths == nil {
+			project.APIClientPaths = []string{}
+		}
+	}
+	return cfg
+}

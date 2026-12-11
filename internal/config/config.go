@@ -93,6 +93,10 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("read config %q: %w", path, err)
 	}
+	return decodeConfig(path, data)
+}
+
+func decodeConfig(path string, data []byte) (Config, error) {
 	defaults := Default()
 	cfg := &defaults
 	if err := json.Unmarshal(data, &cfg); err != nil {
@@ -124,29 +128,37 @@ func save(cfg Config, replace bool) error {
 	if err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	return saveJSON(path, "config", cfg, replace)
+}
+
+func saveJSON(path, kind string, value any, replace bool) error {
+	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
-		return fmt.Errorf("encode config: %w", err)
+		return fmt.Errorf("encode %s: %w", kind, err)
 	}
+	return saveFile(path, kind, append(data, '\n'), replace)
+}
+
+func saveFile(path, kind string, data []byte, replace bool) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create config directory %q: %w", dir, err)
+		return fmt.Errorf("create %s directory %q: %w", kind, dir, err)
 	}
-	file, err := os.CreateTemp(dir, ".config-*")
+	file, err := os.CreateTemp(dir, "."+kind+"-*")
 	if err != nil {
-		return fmt.Errorf("create temporary config in %q: %w", dir, err)
+		return fmt.Errorf("create temporary %s in %q: %w", kind, dir, err)
 	}
 	defer os.Remove(file.Name())
-	_, writeErr := file.Write(append(data, '\n'))
+	_, writeErr := file.Write(data)
 	if err := errors.Join(writeErr, file.Close()); err != nil {
-		return fmt.Errorf("write config %q: %w", path, err)
+		return fmt.Errorf("write %s %q: %w", kind, path, err)
 	}
 	if replace {
 		if err := os.Rename(file.Name(), path); err != nil {
-			return fmt.Errorf("replace config %q: %w", path, err)
+			return fmt.Errorf("replace %s %q: %w", kind, path, err)
 		}
 	} else if err := os.Link(file.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
-		return fmt.Errorf("create config %q: %w", path, err)
+		return fmt.Errorf("create %s %q: %w", kind, path, err)
 	}
 	return nil
 }

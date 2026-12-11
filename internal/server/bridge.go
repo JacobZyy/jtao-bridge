@@ -12,6 +12,7 @@ import (
 
 	"github.com/JacobZyy/jtao-bridge/internal/bug"
 	"github.com/JacobZyy/jtao-bridge/internal/channel/larkcli"
+	"github.com/JacobZyy/jtao-bridge/internal/channel/larkreg"
 	"github.com/JacobZyy/jtao-bridge/internal/channel/larkws"
 	"github.com/JacobZyy/jtao-bridge/internal/channel/meegle"
 	"github.com/JacobZyy/jtao-bridge/internal/config"
@@ -34,6 +35,10 @@ type Bridge struct {
 	serving   bool
 	botCancel context.CancelFunc
 	botDone   chan struct{}
+
+	registrationMu     sync.Mutex
+	registration       *botRegistrationSession
+	registrationRunner larkreg.Runner
 
 	mu          sync.Mutex
 	lark        LarkHealth
@@ -73,6 +78,7 @@ func newBridge(ctx context.Context, db *store.Store, cfg config.Config) *Bridge 
 
 func (b *Bridge) Close() error {
 	b.cancel()
+	b.waitForBotRegistration()
 	b.configMu.Lock()
 	b.stopBot()
 	b.configMu.Unlock()
@@ -111,9 +117,15 @@ func (b *Bridge) saveConfig(cfg config.Config) error {
 	if err := config.Save(cfg); err != nil {
 		return err
 	}
+	b.applyConfig(cfg, false)
+	return nil
+}
+
+// applyConfig runs under configMu after persistence succeeds.
+func (b *Bridge) applyConfig(cfg config.Config, credentialsChanged bool) {
 	previous := b.currentConfig()
 	b.config.Store(&cfg)
-	if cfg.BotEnabled != previous.BotEnabled || cfg.ChannelMode != previous.ChannelMode ||
+	if credentialsChanged || cfg.BotEnabled != previous.BotEnabled || cfg.ChannelMode != previous.ChannelMode ||
 		cfg.OwnerOpenID != previous.OwnerOpenID || !slices.Equal(cfg.AllowedChatIDs, previous.AllowedChatIDs) {
 		if b.serving {
 			b.restartBot(cfg)
@@ -122,7 +134,6 @@ func (b *Bridge) saveConfig(cfg config.Config) error {
 		}
 	}
 	b.notify()
-	return nil
 }
 
 func (b *Bridge) restartBot(cfg config.Config) {
@@ -181,7 +192,11 @@ func (b *Bridge) listen(ctx context.Context, cfg config.Config) {
 
 func configuredChannel(mode config.ChannelMode) (gateway.ChannelAdapter, error) {
 	if mode == config.ChannelModeSDKWS {
-		return larkws.New(os.Getenv("LARK_APP_ID"), os.Getenv("LARK_APP_SECRET"))
+		credentials, err := config.ResolveLarkCredentials()
+		if err != nil {
+			return nil, err
+		}
+		return larkws.New(credentials)
 	}
 	return larkcli.New("", nil, nil), nil
 }

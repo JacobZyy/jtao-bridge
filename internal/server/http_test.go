@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -35,6 +36,9 @@ func bridgeFixture(t *testing.T) *Bridge {
 	dir := t.TempDir()
 	t.Setenv("JTAO_BRIDGE_CONFIG", filepath.Join(dir, "config.json"))
 	t.Setenv("JTAO_BRIDGE_DB", filepath.Join(dir, "bridge.db"))
+	t.Setenv("JTAO_BRIDGE_CREDENTIALS", filepath.Join(dir, "credentials.json"))
+	t.Setenv("LARK_APP_ID", "")
+	t.Setenv("LARK_APP_SECRET", "")
 	cfg := config.Default()
 	cfg.OwnerOpenID = "ou_owner"
 	cfg.Projects = []config.BugProjectConfig{{
@@ -436,5 +440,35 @@ func TestConfigAndBotToggle(t *testing.T) {
 	saved, err := config.Load()
 	if err != nil || cfg.OwnerOpenID != "ou_owner" || cfg.BotEnabled || cfg.ChannelMode != config.ChannelModeSDKWS || len(cfg.Projects) != 1 || !reflect.DeepEqual(cfg, wireConfig(saved)) {
 		t.Fatalf("config = %+v, persisted = %+v, err = %v", cfg, saved, err)
+	}
+}
+
+func TestSDKChannelUsesStoredCredentials(t *testing.T) {
+	b := bridgeFixture(t)
+	t.Setenv("LARK_APP_ID", "")
+	t.Setenv("LARK_APP_SECRET", "")
+	t.Setenv("JTAO_BRIDGE_CREDENTIALS", filepath.Join(t.TempDir(), "credentials.json"))
+	const secret = "fixture-app-secret"
+	if err := config.SaveCredentials(config.Credentials{LarkAppID: "cli_stored", LarkAppSecret: secret}); err != nil {
+		t.Fatal(err)
+	}
+
+	updated := post(t, b, "/api/bugs/config", `{"channelMode":"sdk_ws"}`, http.StatusOK)
+	if _, err := b.channel(b.currentConfig().ChannelMode); err != nil {
+		t.Fatalf("SDK channel could not use stored credentials: %v", err)
+	}
+	current := request(t, b, "GET", "/api/bugs/config", "", http.StatusOK)
+	rejected := post(t, b, "/api/bugs/config", `{"larkAppSecret":"`+secret+`"}`, http.StatusBadRequest)
+	for _, response := range []*httptest.ResponseRecorder{updated, current, rejected} {
+		if strings.Contains(response.Body.String(), secret) {
+			t.Fatal("config response exposed the app secret")
+		}
+	}
+	data, err := os.ReadFile(os.Getenv("JTAO_BRIDGE_CONFIG"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "larkAppSecret") || strings.Contains(string(data), secret) {
+		t.Fatal("bridge config persisted the app secret")
 	}
 }

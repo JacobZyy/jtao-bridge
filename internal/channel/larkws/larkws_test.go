@@ -107,3 +107,25 @@ func TestReplySurfacesSDKBusinessError(t *testing.T) {
 		t.Fatalf("reply err=%v, want the SDK business error", err)
 	}
 }
+
+func TestSDKErrorsRedactAppSecret(t *testing.T) {
+	const secret = "fixture-app-secret"
+	adapter := NewWithClients(func(*dispatcher.EventDispatcher, func()) Connection {
+		return connectionFunc(func(context.Context) error {
+			return errors.New("bootstrap rejected " + secret)
+		})
+	}, replyFunc(func(context.Context, *larkim.ReplyMessageReq) (*larkim.ReplyMessageResp, error) {
+		return &larkim.ReplyMessageResp{CodeError: larkcore.CodeError{Code: 99991672, Msg: "reply rejected " + secret}}, nil
+	}))
+	adapter.appSecret = secret
+
+	if err := adapter.Listen(t.Context(), nil, nil); err == nil || !strings.Contains(err.Error(), "bootstrap rejected [redacted]") {
+		t.Fatal("listener error should retain its diagnostic and redact the secret")
+	}
+	err := gateway.WithCLIResolution(t.Context(), true, gateway.ResolutionTarget{ReplyMessageID: "om_message"}, func(token *gateway.HumanApprovalToken) error {
+		return adapter.Reply(t.Context(), token, "om_message", "Resolved")
+	})
+	if err == nil || !strings.Contains(err.Error(), "99991672") || !strings.Contains(err.Error(), "reply rejected [redacted]") {
+		t.Fatal("reply error should retain its diagnostic and redact the secret")
+	}
+}

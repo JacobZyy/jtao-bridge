@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
@@ -12,6 +13,7 @@ import (
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	sdkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 
+	"github.com/JacobZyy/jtao-bridge/internal/config"
 	"github.com/JacobZyy/jtao-bridge/internal/gateway"
 )
 
@@ -26,20 +28,28 @@ type IMClient interface {
 }
 
 type Adapter struct {
-	connect  ConnectionFactory
-	messages IMClient
+	connect   ConnectionFactory
+	messages  IMClient
+	appSecret string
 }
 
 var _ gateway.ChannelAdapter = (*Adapter)(nil)
 
-func New(appID, appSecret string) (*Adapter, error) {
+func New(credentials config.Credentials) (*Adapter, error) {
+	appID, appSecret := credentials.LarkAppID, credentials.LarkAppSecret
 	if appID == "" || appSecret == "" {
 		return nil, errors.New("Feishu app ID and secret are required for sdk_ws")
 	}
-	client := lark.NewClient(appID, appSecret)
-	return NewWithClients(func(events *dispatcher.EventDispatcher, onReady func()) Connection {
-		return sdkws.NewClient(appID, appSecret, sdkws.WithEventHandler(events), sdkws.WithOnReady(onReady))
-	}, client.Im.Message), nil
+	domain := lark.FeishuBaseUrl
+	if credentials.TenantBrand == "lark" {
+		domain = lark.LarkBaseUrl
+	}
+	client := lark.NewClient(appID, appSecret, lark.WithOpenBaseUrl(domain))
+	adapter := NewWithClients(func(events *dispatcher.EventDispatcher, onReady func()) Connection {
+		return sdkws.NewClient(appID, appSecret, sdkws.WithDomain(domain), sdkws.WithEventHandler(events), sdkws.WithOnReady(onReady))
+	}, client.Im.Message)
+	adapter.appSecret = appSecret
+	return adapter, nil
 }
 
 func NewWithClients(connect ConnectionFactory, messages IMClient) *Adapter {
@@ -56,7 +66,7 @@ func (a *Adapter) Listen(ctx context.Context, onReady func(), handle gateway.Eve
 	})
 	// The SDK owns reconnect and shutdown. Each listener run needs a fresh client.
 	if err := a.connect(events, onReady).Start(ctx); err != nil {
-		return fmt.Errorf("Feishu WebSocket listener: %w", err)
+		return fmt.Errorf("Feishu WebSocket listener: %w", a.redactSDKError(err))
 	}
 	return nil
 }
@@ -71,15 +81,27 @@ func (a *Adapter) Reply(ctx context.Context, approval *gateway.HumanApprovalToke
 	).Build()
 	result, err := a.messages.Reply(ctx, req)
 	if err != nil {
-		return fmt.Errorf("Feishu IM reply: %w", err)
+		return fmt.Errorf("Feishu IM reply: %w", a.redactSDKError(err))
 	}
 	if result == nil {
 		return errors.New("Feishu IM reply returned no result")
 	}
 	if !result.Success() {
-		return fmt.Errorf("Feishu IM reply failed (%d): %s", result.Code, result.Msg)
+		return a.redactSDKError(fmt.Errorf("Feishu IM reply failed (%d): %s", result.Code, result.Msg))
 	}
 	return nil
+}
+
+// SDK errors can contain upstream response text and reach the bridge's HTTP responses.
+func (a *Adapter) redactSDKError(err error) error {
+	if a.appSecret == "" {
+		return err
+	}
+	message := err.Error()
+	if strings.Contains(message, a.appSecret) {
+		return errors.New(strings.ReplaceAll(message, a.appSecret, "[redacted]"))
+	}
+	return err
 }
 
 func decodeMessage(raw *larkim.P2MessageReceiveV1) (gateway.InboundEvent, error) {

@@ -16,6 +16,7 @@ func TestPaths(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("JTAO_BRIDGE_CONFIG", "")
 	t.Setenv("JTAO_BRIDGE_DB", "")
+	t.Setenv("JTAO_BRIDGE_CREDENTIALS", "")
 
 	for _, tc := range []struct {
 		env      string
@@ -24,6 +25,7 @@ func TestPaths(t *testing.T) {
 	}{
 		{"JTAO_BRIDGE_CONFIG", "config.json", ConfigPath},
 		{"JTAO_BRIDGE_DB", "bridge.db", DBPath},
+		{"JTAO_BRIDGE_CREDENTIALS", "credentials.json", CredentialsPath},
 	} {
 		t.Run(tc.env, func(t *testing.T) {
 			want := filepath.Join(home, ".jtao-bridge", tc.filename)

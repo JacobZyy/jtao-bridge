@@ -12,6 +12,12 @@ jtao-bridge listening on http://127.0.0.1:<port>
 
 T3 Code's `JtaoBridgeRuntime` parses this line (matching the `jtao ui` pattern) to discover the managed loopback URL.
 
+### Bot onboarding
+
+`jtao-bridge init` initializes the config and database. In an interactive terminal without SDK credentials, it starts QR registration. Use `--create-bot` to start registration explicitly or `--skip-bot` to initialize locally, including from a terminal. Non-interactive `init` proceeds without registration by default.
+
+`jtao-bridge bot create` and `jtao-bridge auth login lark --new` run the same registration flow. Use `--name` and `--desc` to prefill the app details, `--brand feishu|lark` to choose the registration service (default `feishu`), and `--timeout` to set the time limit (default `10m`). The CLI prints the scan URL to stderr and draws a terminal QR when `lark-cli auth qrcode <url> --ascii` is available. After confirmation it writes a JSON summary to stdout with `appId`, `ownerOpenId`, `tenantBrand`, `configPath`, and `credentialsPath`.
+
 ## 2. Storage & Config Layout
 
 - **Config**: `~/.jtao-bridge/config.json` (overridable via `JTAO_BRIDGE_CONFIG`)
@@ -21,6 +27,7 @@ T3 Code's `JtaoBridgeRuntime` parses this line (matching the `jtao ui` pattern) 
   - `botEnabled` (`boolean`)
   - `autoDispatchFix` (`boolean`)
   - `projects` (`BugProjectConfig[]`)
+- **SDK credentials** (`0600`) are stored in `~/.jtao-bridge/credentials.json` (overridable via `JTAO_BRIDGE_CREDENTIALS`). A complete `LARK_APP_ID` and `LARK_APP_SECRET` environment pair takes precedence for the SDK adapter and health reporting.
 - **Database**: `~/.jtao-bridge/bridge.db` (overridable via `JTAO_BRIDGE_DB`)
   - Pure-Go `modernc.org/sqlite` in WAL mode (`SetMaxOpenConns(1)`).
   - Tables: `bot_events`, `bug_projects`, `bug_cards`, `bug_workitem_links`, `audit_logs`.
@@ -39,7 +46,9 @@ All endpoints live under `/api/...` on `jtao-bridge` (proxied by T3 Code under `
     "mode": "lark_cli",
     "connected": true,
     "ready": true,
-    "error": ""
+    "error": "",
+    "appId": "",
+    "hasCredentials": false
   },
   "meegle": {
     "authenticated": true,
@@ -52,6 +61,8 @@ All endpoints live under `/api/...` on `jtao-bridge` (proxied by T3 Code under `
   }
 }
 ```
+
+`lark.appId` identifies the resolved SDK credentials when `lark.hasCredentials` is `true`. Use `lark.ready` to check whether the listener is ready.
 
 ### `GET /api/bugs/overview`
 
@@ -173,6 +184,24 @@ Reads or updates `~/.jtao-bridge/config.json` (`ownerOpenId`, `allowedChatIds`, 
 ### `POST /api/bot/toggle`
 Request: `{ "enabled": boolean }`
 Starts or stops the live event listener and persists `botEnabled`.
+
+### `POST /api/bot/register/start`
+
+Accepts optional `name`, `desc`, `brand` (`"feishu"` or `"lark"`, default `"feishu"`), and `timeout` (a positive Go duration string, default `"10m"`). An empty request uses all defaults. Returns HTTP 202 with the current registration status. If the QR URL is ready, the response includes it. HTTP 409 indicates a registration is already in progress.
+
+### `GET /api/bot/register/status`
+
+Returns HTTP 200 with the latest registration status for this bridge process. Poll until `status` is `"completed"` or `"failed"`.
+
+| `status` | Additional fields |
+| --- | --- |
+| `idle` | |
+| `starting` | |
+| `pending` | `qrUrl`, `expiresIn` in seconds from QR issuance |
+| `completed` | `appId`, `ownerOpenId`, `tenantBrand` |
+| `failed` | `error` |
+
+The poll continues after the start request ends. On confirmation, the bridge saves the credentials, sets `channelMode` to `sdk_ws`, sets `ownerOpenId` to the authorizing user's Open ID, and enables the bot. The server then starts or restarts the SDK listener. The app secret is stored in the credentials file.
 
 ## 4. 3-Tier Frontend/Backend Boundary Classifier (`internal/boundary`)
 

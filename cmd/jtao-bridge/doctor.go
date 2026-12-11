@@ -43,10 +43,7 @@ func newDoctorCommand() *cobra.Command {
 				checks[binary] = check(exec.LookPath(binary))
 			}
 			if cfg.ChannelMode == config.ChannelModeSDKWS {
-				var err error
-				if os.Getenv("LARK_APP_ID") == "" || os.Getenv("LARK_APP_SECRET") == "" {
-					err = errors.New("set LARK_APP_ID and LARK_APP_SECRET for sdk_ws")
-				}
+				_, err := config.ResolveLarkCredentials()
 				checks["sdk_ws"] = check("", err)
 			} else {
 				checks["lark-cli"] = check(exec.LookPath("lark-cli"))

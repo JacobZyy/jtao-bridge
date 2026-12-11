@@ -41,6 +41,8 @@ func (b *Bridge) Handler() http.Handler {
 	})
 	mux.HandleFunc("POST /api/bugs/config", b.updateConfig)
 	mux.HandleFunc("POST /api/bot/toggle", b.toggleBot)
+	mux.HandleFunc("POST /api/bot/register/start", b.startBotRegistration)
+	mux.HandleFunc("GET /api/bot/register/status", b.botRegistrationStatus)
 	return mux
 }
 

@@ -12,6 +12,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/JacobZyy/jtao-bridge/internal/channel"
+	"github.com/JacobZyy/jtao-bridge/internal/channel/larkreg"
+	"github.com/JacobZyy/jtao-bridge/internal/server"
 )
 
 type authProvider struct {
@@ -25,14 +27,30 @@ var authProviders = map[string]authProvider{
 	"meegle": {binary: "meegle", statusArgs: []string{"--format", "json"}},
 }
 
-func newAuthCommand() *cobra.Command {
+func newAuthCommand(runner larkreg.Runner) *cobra.Command {
 	group := &cobra.Command{Use: "auth", Short: "Check or authorize the connector CLIs"}
 	providers := []string{"lark", "meegle"}
 	var host string
+	var createBot bool
+	var registration server.BotRegistrationOptions
 	login := &cobra.Command{
 		Use: "login {lark|meegle}", Short: "Log in with the selected connector CLI", ValidArgs: providers,
 		Args: cobra.MatchAll(cobra.ExactArgs(1), cobra.OnlyValidArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if createBot {
+				if args[0] != "lark" {
+					return errors.New("--new applies to Lark login")
+				}
+				if host != "" {
+					return errors.New("--host applies to Meegle login")
+				}
+				return runBotCreation(cmd, args, registration, runner)
+			}
+			for _, flag := range []string{"name", "desc", "brand", "timeout"} {
+				if cmd.Flags().Changed(flag) {
+					return fmt.Errorf("--%s requires Lark login with --new", flag)
+				}
+			}
 			provider := authProviders[args[0]]
 			params := append([]string{"auth", "login"}, provider.loginArgs...)
 			if host != "" {
@@ -47,6 +65,8 @@ func newAuthCommand() *cobra.Command {
 		},
 	}
 	login.Flags().StringVar(&host, "host", "", "Meegle host for OAuth login")
+	login.Flags().BoolVar(&createBot, "new", false, "Register and configure a new Feishu or Lark bot")
+	bindBotRegistrationFlags(login, &registration)
 	group.AddCommand(login, &cobra.Command{
 		Use: "status [lark|meegle]", Short: "Show connector authentication status", ValidArgs: providers,
 		Args: cobra.MatchAll(cobra.MaximumNArgs(1), cobra.OnlyValidArgs),

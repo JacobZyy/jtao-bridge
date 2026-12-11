@@ -22,10 +22,12 @@ type Health struct {
 }
 
 type LarkHealth struct {
-	Mode      config.ChannelMode `json:"mode"`
-	Connected bool               `json:"connected"`
-	Ready     bool               `json:"ready"`
-	Error     string             `json:"error"`
+	Mode           config.ChannelMode `json:"mode"`
+	Connected      bool               `json:"connected"`
+	Ready          bool               `json:"ready"`
+	Error          string             `json:"error"`
+	AppID          string             `json:"appId"`
+	HasCredentials bool               `json:"hasCredentials"`
 }
 
 type MeegleHealth struct {
@@ -40,9 +42,15 @@ type JtaoHealth struct {
 }
 
 func (b *Bridge) Health(ctx context.Context) Health {
+	b.configMu.Lock()
 	b.mu.Lock()
 	lark := b.lark
 	b.mu.Unlock()
+	if credentials, err := config.ResolveLarkCredentials(); err == nil {
+		lark.AppID = credentials.LarkAppID
+		lark.HasCredentials = true
+	}
+	b.configMu.Unlock()
 	meegle := b.meegleHealth(ctx)
 	lastSync, err := b.db.LatestAuditLog(ctx, bug.SyncAuditAction)
 	if err == nil {

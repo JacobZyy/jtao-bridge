@@ -185,7 +185,7 @@ Only `serve` starts a poller. The HTTP bridge, CLI, MCP and owner commands seria
 
 When Meegle marks an issue as resolved, closed or terminated, sync moves its existing local card to `resolved` and preserves any final resolution reason. Sync skips terminal issues without a local card and leaves ongoing resolutions alone. When the query omits an open card, for example after reassignment to QA, the bridge checks its status by work item ID. A full sync also checks open cards in spaces outside the current mappings.
 
-When the query returns a previously resolved bug in an open state, sync clears its final resolution and triages it again. For open issues without a workspace, the bridge can resolve a linked story with `repoResolverCommand` and match repositories under `workspaceRoots` or the local jtao registry. It saves the workspace and target branch without authorizing any Feishu chats. New cards and unclassified cards in `triaging` receive read-only boundary checks. Sync never dispatches a fix, even when `autoDispatchFix` is enabled.
+When the query returns a previously resolved bug in an open state, sync clears its final resolution and triages it again. For open issues without a workspace, the bridge can resolve a linked story with `repoResolverCommand` and match repositories under `workspaceRoots` or the local jtao registry. It saves the workspace and target branch without authorizing any Feishu chats. New cards and unclassified cards in `triaging` receive read-only boundary checks; when `autoDispatchFix` is enabled, cards verified as `frontend_local` with concrete evidence in a mapped workspace automatically dispatch a `jtao` Solo fix.
 
 ### `POST /api/bugs/triage`
 Request: `{ "bugId": string, "extraContext"?: string }`

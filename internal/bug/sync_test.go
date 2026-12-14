@@ -11,6 +11,7 @@ import (
 	"github.com/JacobZyy/jtao-bridge/internal/boundary"
 	"github.com/JacobZyy/jtao-bridge/internal/channel/meegle"
 	"github.com/JacobZyy/jtao-bridge/internal/config"
+	"github.com/JacobZyy/jtao-bridge/internal/jtaocli"
 	"github.com/JacobZyy/jtao-bridge/internal/store"
 )
 
@@ -71,7 +72,7 @@ func (s *snapshotSource) GetBugSnapshot(ctx context.Context, projectKey, workIte
 
 func TestSyncReassignedAndReturnedBug(t *testing.T) {
 	triages := 0
-	engine, cfg := engineFixture(t, true, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
+	engine, cfg := engineFixture(t, false, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
 		triages++
 		return frontendFinding()
 	}), nil)
@@ -247,7 +248,7 @@ func TestSyncDiscoversSpacesOnlyWithoutEnabledProjects(t *testing.T) {
 
 func TestSyncSkipsHistoricalBugsAndTriagesReopenedAndOpenCardsOnce(t *testing.T) {
 	var classified []string
-	engine, cfg := engineFixture(t, true, classifyFunc(func(_ context.Context, project config.BugProjectConfig, report boundary.Report) boundary.Result {
+	engine, cfg := engineFixture(t, false, classifyFunc(func(_ context.Context, project config.BugProjectConfig, report boundary.Report) boundary.Result {
 		classified = append(classified, report.Title)
 		if project.WorkspaceRoot == "" {
 			t.Fatal("triage missing mapped workspace")
@@ -521,5 +522,65 @@ func TestSyncClearsResolvedSyncFailedWhenUpstreamTerminal(t *testing.T) {
 	if err != nil || stillFailed.ColumnStatus != store.ColumnResolved || stillFailed.ExternalSyncStatus != store.SyncFailed ||
 		stillFailed.ExternalSyncError != "ErrFieldRequired" {
 		t.Fatalf("still-open card = %+v, %v", stillFailed, err)
+	}
+}
+
+func TestSyncAutoDispatchesFrontendFixWhenEnabled(t *testing.T) {
+	var created []jtaocli.CreateRequest
+	ran := make(chan jtaocli.SoloOptions, 2)
+	engine, cfg := engineFixture(t, true, classifyFunc(func(_ context.Context, _ config.BugProjectConfig, report boundary.Report) boundary.Result {
+		switch report.Title {
+		case "Backend bug":
+			return boundary.Result{Verdict: store.BoundaryOutOfScopeBackend, Reason: "Backend API bug"}
+		case "Needs human":
+			return boundary.Result{Verdict: store.BoundaryNeedsHuman, Reason: "Missing reproduction"}
+		default:
+			return frontendFinding()
+		}
+	}), workStub{
+		create: func(_ context.Context, req jtaocli.CreateRequest) (jtaocli.WorkItem, error) {
+			created = append(created, req)
+			return jtaocli.WorkItem{ID: req.ID, Title: req.Title, Status: "active"}, nil
+		},
+		run: func(_ context.Context, _, _ string, opts jtaocli.SoloOptions) (jtaocli.SoloResult, error) {
+			ran <- opts
+			var res jtaocli.SoloResult
+			res.Run.Status = "done"
+			return res, nil
+		},
+	})
+	project := cfg.Projects[0]
+	source := &syncSource{items: map[string][]meegle.Bug{project.MeegleProjectKey: {
+		{ID: "fe-1", Title: "Hide batch actions on All tab", StatusKey: "OPEN"},
+		{ID: "be-1", Title: "Backend bug", StatusKey: "OPEN"},
+		{ID: "nh-1", Title: "Needs human", StatusKey: "OPEN"},
+	}}}
+	summary, err := engine.SyncMeegle(t.Context(), SyncRequest{}, source)
+	if err != nil || len(summary.Errors) != 0 || summary.Created != 3 {
+		t.Fatalf("sync = %+v, %v", summary, err)
+	}
+	engine.WaitForRuns()
+	if len(created) != 1 || !sameWorkspace(created[0].Workspace, project.WorkspaceRoot) || created[0].Title != "Hide batch actions on All tab" {
+		t.Fatalf("created work items = %+v", created)
+	}
+	select {
+	case opts := <-ran:
+		if opts.DeliveryMode != project.DeliveryMode {
+			t.Fatalf("solo options = %+v", opts)
+		}
+	default:
+		t.Fatal("expected Solo fix run")
+	}
+	feCard, err := engine.db.GetBugCardByMeegleWorkItem(t.Context(), project.MeegleProjectKey, "fe-1")
+	if err != nil || feCard.ColumnStatus != store.ColumnFixing || feCard.BoundaryVerdict != store.BoundaryFrontendLocal {
+		t.Fatalf("frontend card = %+v, %v", feCard, err)
+	}
+	links, err := engine.db.ListBugWorkItemLinks(t.Context(), feCard.ID)
+	if err != nil || len(links) != 1 || links[0].WorkItemID != created[0].ID {
+		t.Fatalf("links = %+v, %v", links, err)
+	}
+	summary, err = engine.SyncMeegle(t.Context(), SyncRequest{}, source)
+	if err != nil || len(summary.Errors) != 0 || summary.Unchanged != 3 || len(created) != 1 {
+		t.Fatalf("repeat sync = %+v, %v, created = %d", summary, err, len(created))
 	}
 }

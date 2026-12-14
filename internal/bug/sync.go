@@ -438,7 +438,6 @@ func (e *Engine) importMeegleBug(ctx context.Context, project config.BugProjectC
 		}
 	}
 	report := boundary.Report{Title: card.Title, Description: card.Description}
-	// Sync is read-only upstream and never starts a Solo fix, even with auto dispatch enabled.
-	_, err = e.triage(ctx, card, project, report, false)
+	_, err = e.triage(ctx, card, project, report, e.currentConfig().AutoDispatchFix)
 	return created, updated || (!created && err == nil), errors.Join(bindErr, err)
 }

@@ -192,7 +192,7 @@ func TestSyncRetriagesUnmappedCardsAfterStoryAttribution(t *testing.T) {
 		}
 		return frontendFinding()
 	}))
-	cfg.AutoDispatchFix = true // The fixture rejects any attempt to create a fix.
+	cfg.AutoDispatchFix = false // Verify story attribution re-triage without starting a Solo fix.
 	cart, checkout := cfg.Projects[0], cfg.Projects[1]
 	cfg.Projects = cfg.Projects[:1]
 	key := cart.MeegleProjectKey

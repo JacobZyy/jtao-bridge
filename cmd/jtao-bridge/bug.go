@@ -46,7 +46,7 @@ func newBugCommand() *cobra.Command {
 		}),
 	}
 	triage.Flags().StringVar(&extraContext, "extra-context", "", "Additional context for boundary classification")
-	group.AddCommand(sync, triage, newResolveCommand(), &cobra.Command{
+	group.AddCommand(sync, triage, newResolveCommand(), newShowCommand(), &cobra.Command{
 		Use: "list", Short: "List local bug cards", Args: cobra.NoArgs,
 		RunE: withBridge(func(cmd *cobra.Command, _ []string, bridge *server.Bridge) error {
 			cards, err := bridge.ListBugs(cmd.Context())
@@ -57,6 +57,24 @@ func newBugCommand() *cobra.Command {
 		}),
 	})
 	return group
+}
+
+func newShowCommand() *cobra.Command {
+	var req server.ShowBugRequest
+	cmd := &cobra.Command{
+		Use: "show BUG_ID_OR_MEEGLE_ID", Short: "Show a local bug card, linked work items, project, and images", Args: cobra.ExactArgs(1),
+		RunE: withBridge(func(cmd *cobra.Command, args []string, bridge *server.Bridge) error {
+			req.ID = args[0]
+			result, err := bridge.ShowBug(cmd.Context(), req)
+			if err != nil {
+				return err
+			}
+			return printJSON(cmd, result)
+		}),
+	}
+	cmd.Flags().BoolVar(&req.Live, "live", false, "Fetch the current Meegle work item and comments")
+	cmd.Flags().BoolVar(&req.WithComments, "with-comments", false, "Fetch Meegle comments without requiring --live")
+	return cmd
 }
 
 func newResolveCommand() *cobra.Command {

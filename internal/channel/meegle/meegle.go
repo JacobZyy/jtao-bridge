@@ -92,6 +92,10 @@ func (c *Client) Get(ctx context.Context, req GetRequest) (json.RawMessage, erro
 	return c.call(ctx, "workitem", "get", req)
 }
 
+func (c *Client) CommentList(ctx context.Context, item WorkItemRef) (json.RawMessage, error) {
+	return c.call(ctx, "comment", "list", item)
+}
+
 func (c *Client) MetaFields(ctx context.Context, req MetaFieldsRequest) (json.RawMessage, error) {
 	return c.call(ctx, "workitem", "meta-fields", req)
 }

@@ -28,6 +28,13 @@ func newServer(bridge *server.Bridge) *sdk.Server {
 		return bugList{Cards: cards}, err
 	})
 	addTool(s, &sdk.Tool{
+		Name: "bug_get", Description: "Show a bug by local ID or Meegle work item ID with links, project, and image URLs. Set live for the current Meegle work item and comments, or withComments for comments alone.",
+		Annotations: &sdk.ToolAnnotations{ReadOnlyHint: true},
+	}, func(ctx context.Context, req server.ShowBugRequest) (any, error) {
+		// The SDK infers a byte array for json.RawMessage. Preserve Meegle's arbitrary JSON.
+		return bridge.ShowBug(ctx, req)
+	})
+	addTool(s, &sdk.Tool{
 		Name: "bug_sync", Description: "Import bugs from enabled Meegle projects into the local board. Pass projectId to sync one project.",
 	}, bridge.Sync)
 	addTool(s, &sdk.Tool{

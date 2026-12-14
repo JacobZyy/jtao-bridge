@@ -34,6 +34,9 @@ func TestReadCommands(t *testing.T) {
 		{"workitem", "get", `{"project_key":"proj","work_item_id":"9007199254740993","fields":["_all"],"page_size":100,"page_token":"next"}`, func(c *Client) (json.RawMessage, error) {
 			return c.Get(ctx, GetRequest{WorkItemRef: item, Fields: []string{"_all"}, PageSize: 100, PageToken: "next"})
 		}},
+		{"comment", "list", `{"project_key":"proj","work_item_id":"9007199254740993"}`, func(c *Client) (json.RawMessage, error) {
+			return c.CommentList(ctx, item)
+		}},
 		{"workitem", "meta-fields", `{"project_key":"proj","work_item_type":"issue","field_keys":["resolution_reason"],"page_num":1}`, func(c *Client) (json.RawMessage, error) {
 			return c.MetaFields(ctx, MetaFieldsRequest{ProjectKey: "proj", WorkItemType: "issue", FieldKeys: []string{"resolution_reason"}, PageNum: 1})
 		}},

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"time"
 )
 
@@ -107,6 +108,26 @@ func (s *Store) GetBugCardByMeegleWorkItem(ctx context.Context, projectKey, work
 	return scanBugCard(s.db.QueryRowContext(ctx, `SELECT `+cardColumns+` FROM bug_cards
         WHERE meegle_project_key = ? AND meegle_work_item_id = ?
           AND meegle_project_key <> '' AND meegle_work_item_id <> ''`, projectKey, workItemID))
+}
+
+// GetBugCardByMeegleID looks across spaces. A work item ID is unique only within a project.
+func (s *Store) GetBugCardByMeegleID(ctx context.Context, workItemID string) (BugCard, error) {
+	if workItemID == "" {
+		return BugCard{}, sql.ErrNoRows
+	}
+	cards, err := queryAll(ctx, s.db, scanBugCard, `SELECT `+cardColumns+` FROM bug_cards
+        WHERE meegle_work_item_id = ? LIMIT 2`, workItemID)
+	if err != nil {
+		return BugCard{}, err
+	}
+	switch len(cards) {
+	case 0:
+		return BugCard{}, sql.ErrNoRows
+	case 1:
+		return cards[0], nil
+	default:
+		return BugCard{}, fmt.Errorf("ambiguous Meegle work item ID %q across projects, use a local bug ID", workItemID)
+	}
 }
 
 func (s *Store) ListBugCards(ctx context.Context) ([]BugCard, error) {

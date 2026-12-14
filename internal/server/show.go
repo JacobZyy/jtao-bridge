@@ -110,6 +110,17 @@ func (result BugContext) Text() string {
 			fmt.Fprintln(&out, "storyWorkspaceRoot:", project.StoryWorkspaceRoot)
 		}
 	}
+	for _, link := range result.Card.LinkedThreads {
+		scope := "environment=" + link.EnvironmentID
+		if link.ProjectID != "" {
+			scope += ", project=" + link.ProjectID
+		}
+		fmt.Fprintf(&out, "Thread: %s [%s]", link.ThreadID, scope)
+		if link.Title != "" {
+			fmt.Fprint(&out, " ", link.Title)
+		}
+		out.WriteByte('\n')
+	}
 	for _, link := range result.Card.LinkedWorkItems {
 		fmt.Fprintln(&out, "Work item:", link.WorkItemID, link.Title, link.Branch)
 	}

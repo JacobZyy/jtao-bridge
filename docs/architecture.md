@@ -30,7 +30,7 @@ T3 Code's `JtaoBridgeRuntime` parses this line (matching the `jtao ui` pattern) 
 - **SDK credentials** (`0600`) are stored in `~/.jtao-bridge/credentials.json` (overridable via `JTAO_BRIDGE_CREDENTIALS`). A complete `LARK_APP_ID` and `LARK_APP_SECRET` environment pair takes precedence for the SDK adapter and health reporting.
 - **Database**: `~/.jtao-bridge/bridge.db` (overridable via `JTAO_BRIDGE_DB`)
   - Pure-Go `modernc.org/sqlite` in WAL mode (`SetMaxOpenConns(1)`).
-  - The database contains `bot_events`, `bug_projects`, `bug_cards`, `bug_workitem_links`, `meegle_resolve_field_cache` and `audit_logs`.
+  - The database contains `bot_events`, `bug_projects`, `bug_cards`, `bug_workitem_links`, `bug_thread_links`, `meegle_resolve_field_cache`, and `audit_logs`.
 
 ## 3. HTTP + SSE API Contract
 
@@ -128,6 +128,17 @@ Overview and SSE snapshots read SQLite without running Meegle. They reuse the la
       "externalSyncStatus": "not_synced",
       "externalSyncError": "",
       "workspaceRoot": "/abs/path/to/repo",
+      "linkedThreads": [
+        {
+          "bugId": "bug_xxx",
+          "environmentId": "local",
+          "threadId": "thread-1",
+          "projectId": "proj-1",
+          "title": "Investigate button alignment",
+          "createdAt": "2026-12-10T14:00:00Z",
+          "updatedAt": "2026-12-10T14:00:00Z"
+        }
+      ],
       "linkedWorkItems": [
         {
           "workspacePath": "/abs/path/to/repo",
@@ -177,6 +188,25 @@ Re-runs the 3-tier boundary classifier & triage for the card.
 Request: `{ "bugId": string, "workspaceRoot"?: string, "objectiveOverride"?: string, "deliveryMode"?: string }`
 Creates and launches a `jtao` Solo WorkItem via `jtao` CLI (`jtao work create` + `jtao solo run`), links it to the bug card, and transitions `columnStatus` to `"fixing"`.
 
+### Link existing T3 threads and jtao work items
+
+Each card can reference multiple threads and work items. A thread or work item can belong to multiple cards. The overview, detail, SSE snapshots and `bug show` always include `linkedThreads` and `linkedWorkItems` on each card, using `[]` for an empty collection.
+
+| POST route | Required JSON fields | Optional JSON fields |
+| --- | --- | --- |
+| `/api/bugs/threads/link` | `bugId`, `environmentId`, `threadId` | `projectId`, `title` |
+| `/api/bugs/threads/unlink` | `bugId`, `environmentId`, `threadId` | None |
+| `/api/bugs/workitems/link` | `bugId`, `workspacePath`, `workItemId` | `title`, `state`, `branch`, `commitHash` |
+| `/api/bugs/workitems/unlink` | `bugId`, `workspacePath`, `workItemId` | None |
+
+All fields are strings. Use the local card ID for `bugId`. The required fields identify a single association. Linking again updates only nonempty metadata and preserves the original creation time. Unlinking removes just that association. Each successful request returns the updated card and triggers an SSE refresh. Missing or blank required fields return HTTP 400. A missing card or an unlink request for a missing association returns HTTP 404.
+
+After creating a jtao work item, an agent can call the MCP tool `bug_link_workitem` with the same fields as the work item link route, or run the CLI once per work item.
+
+```sh
+jtao-bridge bug link-workitem --bug-id bug_xxx --workspace /abs/path/to/repo --work-item-id fix-bug-123 --title "Fix button alignment"
+```
+
 ### `POST /api/bugs/move`
 Request: `{ "bugId": string, "targetColumn": string, "note"?: string }`
 Moves a card manually between non-terminal columns (`"triaging" | "fixing" | "needs_human" | "out_of_scope" | "pending_verify"`).
@@ -186,7 +216,7 @@ Entering `fixing` through a move or dispatch attempts the linked Meegle item's `
 
 ### `GET /api/bugs/detail?bugId=<id>`
 
-Returns `{ "ok": true, "card": BugCardRecord, "detail"?: BugMeegleDetail, "detailError"?: string }` for a local card ID. The card includes its linked work items. For a linked Meegle issue, `detail` includes the current status, people, story, description, images, display fields and comments. If the upstream read fails, the bridge still returns HTTP 200 with the local card and `detailError`. An unlinked card needs no upstream read.
+Returns `{ "ok": true, "card": BugCardRecord, "detail"?: BugMeegleDetail, "detailError"?: string }` for a local card ID. The card includes its linked threads and work items. For a linked Meegle issue, `detail` includes the current status, people, story, description, images, display fields and comments. If the upstream read fails, the bridge still returns HTTP 200 with the local card and `detailError`. An unlinked card needs no upstream read.
 
 ### `GET /api/bugs/image?bugId=<id>&index=<n>`
 

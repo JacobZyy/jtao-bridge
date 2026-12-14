@@ -45,7 +45,7 @@ const (
 	SyncFailed     ExternalSyncStatus = "sync_failed"
 )
 
-// BugCard holds card data. ListBugWorkItemLinks returns its linked work items.
+// BugCard holds the card data independently of its work item and thread links.
 type BugCard struct {
 	ID                    string             `json:"id"`
 	SourceType            SourceType         `json:"sourceType"`
@@ -135,13 +135,19 @@ func (s *Store) ListBugCards(ctx context.Context) ([]BugCard, error) {
 	return queryAll(ctx, s.db, scanBugCard, `SELECT `+cardColumns+` FROM bug_cards ORDER BY created_at, id`)
 }
 
-// BugCardWithLinks is the board's read model, including an empty array for a card without links.
+// BugCardWithLinks is the board's read model. Both link collections serialize as arrays.
 type BugCardWithLinks struct {
 	BugCard
 	LinkedWorkItems []BugWorkItemLink `json:"linkedWorkItems"`
+	LinkedThreads   []BugThreadLink   `json:"linkedThreads"`
 }
 
 func (s *Store) ListBugCardsWithLinks(ctx context.Context) ([]BugCardWithLinks, error) {
+	return s.ListBugBoard(ctx)
+}
+
+// ListBugBoard reads both link sets in the same snapshot without multiplying rows per card.
+func (s *Store) ListBugBoard(ctx context.Context) ([]BugCardWithLinks, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
@@ -155,18 +161,26 @@ func (s *Store) ListBugCardsWithLinks(ctx context.Context) ([]BugCardWithLinks, 
 	if err != nil {
 		return nil, err
 	}
-	byCard := make(map[string][]BugWorkItemLink)
+	threads, err := queryAll(ctx, tx, scanBugThreadLink, `SELECT `+threadLinkColumns+` FROM bug_thread_links ORDER BY bug_id, environment_id, thread_id`)
+	if err != nil {
+		return nil, err
+	}
+	workItemsByCard := make(map[string][]BugWorkItemLink)
 	for _, link := range links {
-		byCard[link.BugID] = append(byCard[link.BugID], link)
+		workItemsByCard[link.BugID] = append(workItemsByCard[link.BugID], link)
+	}
+	threadsByCard := make(map[string][]BugThreadLink)
+	for _, thread := range threads {
+		threadsByCard[thread.BugID] = append(threadsByCard[thread.BugID], thread)
 	}
 	board := make([]BugCardWithLinks, 0, len(cards))
 	for _, card := range cards {
-		board = append(board, NewBugCardWithLinks(card, byCard[card.ID]))
+		board = append(board, NewBugCardWithLinks(card, workItemsByCard[card.ID], threadsByCard[card.ID]))
 	}
 	return board, tx.Commit()
 }
 
-func NewBugCardWithLinks(card BugCard, links []BugWorkItemLink) BugCardWithLinks {
+func NewBugCardWithLinks(card BugCard, links []BugWorkItemLink, threads []BugThreadLink) BugCardWithLinks {
 	if card.EvidenceRefs == nil {
 		card.EvidenceRefs = []string{}
 	}
@@ -176,7 +190,10 @@ func NewBugCardWithLinks(card BugCard, links []BugWorkItemLink) BugCardWithLinks
 	if links == nil {
 		links = []BugWorkItemLink{}
 	}
-	return BugCardWithLinks{BugCard: card, LinkedWorkItems: links}
+	if threads == nil {
+		threads = []BugThreadLink{}
+	}
+	return BugCardWithLinks{BugCard: card, LinkedWorkItems: links, LinkedThreads: threads}
 }
 
 // UpsertMeegleBugCard refreshes imported fields without overwriting local workflow state.

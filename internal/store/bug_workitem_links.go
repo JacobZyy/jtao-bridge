@@ -24,6 +24,17 @@ func (s *Store) CreateBugWorkItemLink(ctx context.Context, link BugWorkItemLink)
 	return err
 }
 
+// Relinking by ID alone must preserve metadata recorded by Solo and the reconciler.
+func (s *Store) UpsertBugWorkItemLink(ctx context.Context, link BugWorkItemLink) error {
+	_, err := s.db.ExecContext(ctx, insertLink+`
+        ON CONFLICT (bug_id, workspace_path, work_item_id) DO UPDATE SET
+            title = COALESCE(NULLIF(excluded.title, ''), title),
+            state = COALESCE(NULLIF(excluded.state, ''), state),
+            branch = COALESCE(NULLIF(excluded.branch, ''), branch),
+            commit_hash = COALESCE(NULLIF(excluded.commit_hash, ''), commit_hash)`, linkArgs(link)...)
+	return err
+}
+
 // StartBugFix records a link and its fixing column before the worker may launch.
 func (s *Store) StartBugFix(ctx context.Context, link BugWorkItemLink) error {
 	tx, err := s.db.BeginTx(ctx, nil)

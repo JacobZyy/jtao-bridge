@@ -79,3 +79,66 @@ func TestBugShowFlags(t *testing.T) {
 		}
 	})
 }
+
+func TestBugLinkWorkItem(t *testing.T) {
+	onboardingFixture(t)
+	t.Setenv("PATH", t.TempDir())
+	ctx := t.Context()
+	db, err := store.Open(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.CreateBugCard(ctx, store.BugCard{ID: "bug", SourceType: store.SourceManual}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertBugThreadLink(ctx, store.BugThreadLink{
+		BugID: "bug", EnvironmentID: "local", ThreadID: "t1", ProjectID: "web", Title: "Investigate",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		cmd := newRootCommand(nil)
+		cmd.SetOut(&out)
+		cmd.SetArgs(append([]string{"bug"}, args...))
+		err := cmd.ExecuteContext(ctx)
+		return out.String(), err
+	}
+	for _, args := range [][]string{
+		{"link-workitem", "--bug-id", "bug", "--workspace", "/repo"},
+		{"link-workitem", "--bug-id", "bug", "--workspace", " ", "--work-item-id", "wi"},
+		{"link-workitem", "--bug-id", "unknown", "--workspace", "/repo", "--work-item-id", "wi"},
+	} {
+		if _, err := run(args...); err == nil {
+			t.Errorf("expected error from %v", args)
+		}
+	}
+	const workspace = "/repo with spaces"
+	base := []string{"link-workitem", "--bug-id", "bug", "--workspace", workspace, "--work-item-id"}
+	for _, args := range [][]string{{"wi1", "--title", "Fix layout"}, {"wi1"}, {"wi2"}} {
+		out, err := run(append(base, args...)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var card store.BugCardWithLinks
+		if err := json.Unmarshal([]byte(out), &card); err != nil || card.ID != "bug" || len(card.LinkedThreads) != 1 ||
+			len(card.LinkedWorkItems) == 0 || card.LinkedWorkItems[0].WorkspacePath != workspace || card.LinkedWorkItems[0].Title != "Fix layout" {
+			t.Fatalf("link-workitem = %s, %v", out, err)
+		}
+	}
+	out, err := run("show", "bug")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got server.BugContext
+	if err := json.Unmarshal([]byte(out), &got); err != nil || len(got.Card.LinkedThreads) != 1 ||
+		got.Card.LinkedThreads[0].ThreadID != "t1" || len(got.Card.LinkedWorkItems) != 2 || got.Card.LinkedWorkItems[1].WorkItemID != "wi2" {
+		t.Fatalf("bug show = %s, %v", out, err)
+	}
+	out, err = run("show", "bug", "--text")
+	if err != nil || !strings.Contains(out, "Thread: t1 [environment=local, project=web] Investigate") ||
+		!strings.Contains(out, "Work item: wi1 Fix layout") || !strings.Contains(out, "Work item: wi2") {
+		t.Fatalf("bug show --text = %q, %v", out, err)
+	}
+}

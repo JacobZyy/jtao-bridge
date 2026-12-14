@@ -78,6 +78,20 @@ CREATE TABLE IF NOT EXISTS bug_workitem_links (
     PRIMARY KEY (bug_id, workspace_path, work_item_id)
 );
 
+CREATE TABLE IF NOT EXISTS bug_thread_links (
+    bug_id TEXT NOT NULL REFERENCES bug_cards (id) ON DELETE CASCADE,
+    environment_id TEXT NOT NULL CHECK (environment_id <> ''),
+    thread_id TEXT NOT NULL CHECK (thread_id <> ''),
+    project_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (bug_id, environment_id, thread_id)
+);
+
+CREATE INDEX IF NOT EXISTS bug_thread_links_thread
+    ON bug_thread_links (environment_id, thread_id);
+
 CREATE TABLE IF NOT EXISTS audit_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     action TEXT NOT NULL CHECK (action <> ''),

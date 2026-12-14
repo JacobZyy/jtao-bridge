@@ -46,7 +46,7 @@ func newBugCommand() *cobra.Command {
 		}),
 	}
 	triage.Flags().StringVar(&extraContext, "extra-context", "", "Additional context for boundary classification")
-	group.AddCommand(sync, triage, newResolveCommand(), newShowCommand(), &cobra.Command{
+	group.AddCommand(sync, triage, newResolveCommand(), newShowCommand(), newLinkWorkItemCommand(), &cobra.Command{
 		Use: "list", Short: "List local bug cards", Args: cobra.NoArgs,
 		RunE: withBridge(func(cmd *cobra.Command, _ []string, bridge *server.Bridge) error {
 			cards, err := bridge.ListBugs(cmd.Context())
@@ -59,11 +59,33 @@ func newBugCommand() *cobra.Command {
 	return group
 }
 
+func newLinkWorkItemCommand() *cobra.Command {
+	var req server.LinkWorkItemRequest
+	cmd := &cobra.Command{
+		Use: "link-workitem", Short: "Link an existing jtao work item to a local bug card", Args: cobra.NoArgs,
+		RunE: withBridge(func(cmd *cobra.Command, _ []string, bridge *server.Bridge) error {
+			card, err := bridge.LinkWorkItem(cmd.Context(), req)
+			if err != nil {
+				return err
+			}
+			return printJSON(cmd, card)
+		}),
+	}
+	cmd.Flags().StringVar(&req.BugID, "bug-id", "", "Local bug card ID")
+	cmd.Flags().StringVar(&req.WorkspacePath, "workspace", "", "Path to the jtao workspace")
+	cmd.Flags().StringVar(&req.WorkItemID, "work-item-id", "", "jtao work item ID")
+	cmd.Flags().StringVar(&req.Title, "title", "", "Work item title")
+	for _, name := range []string{"bug-id", "workspace", "work-item-id"} {
+		_ = cmd.MarkFlagRequired(name)
+	}
+	return cmd
+}
+
 func newShowCommand() *cobra.Command {
 	var req server.ShowBugRequest
 	var text bool
 	cmd := &cobra.Command{
-		Use: "show BUG_ID_OR_MEEGLE_ID", Short: "Show a local bug card, linked work items, project, and images", Args: cobra.ExactArgs(1),
+		Use: "show BUG_ID_OR_MEEGLE_ID", Short: "Show a local bug card, linked threads and work items, project, and images", Args: cobra.ExactArgs(1),
 		RunE: withBridge(func(cmd *cobra.Command, args []string, bridge *server.Bridge) error {
 			req.ID = args[0]
 			result, err := bridge.ShowBug(cmd.Context(), req)

@@ -71,6 +71,17 @@ func testSession(t *testing.T) (*store.Store, *sdk.ClientSession) {
 	return db, session
 }
 
+func bugToolSession(t *testing.T) (*sdk.ClientSession, store.BugCard) {
+	t.Helper()
+	ctx := t.Context()
+	db, session := testSession(t)
+	card := store.BugCard{ID: "bug_mcp", SourceType: store.SourceMeegle, MeegleProjectKey: "web", MeegleWorkItemID: "42"}
+	if err := db.CreateBugCard(ctx, card); err != nil {
+		t.Fatal(err)
+	}
+	return session, card
+}
+
 func TestBugSyncReturnsNestedResolveFields(t *testing.T) {
 	ctx := t.Context()
 	db, session := testSession(t)
@@ -99,13 +110,29 @@ func TestBugSyncReturnsNestedResolveFields(t *testing.T) {
 	}
 }
 
-func TestBugGet(t *testing.T) {
-	ctx := t.Context()
-	db, session := testSession(t)
-	card := store.BugCard{ID: "bug_mcp", SourceType: store.SourceMeegle, MeegleProjectKey: "web", MeegleWorkItemID: "42"}
-	if err := db.CreateBugCard(ctx, card); err != nil {
+func callBugTool[T any](t *testing.T, session *sdk.ClientSession, name string, args map[string]any) T {
+	t.Helper()
+	result, err := session.CallTool(t.Context(), &sdk.CallToolParams{Name: name, Arguments: args})
+	if err != nil {
 		t.Fatal(err)
 	}
+	if result.IsError || result.StructuredContent == nil {
+		t.Fatalf("%s(%v) = %+v", name, args, result)
+	}
+	data, err := json.Marshal(result.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got T
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func TestBugGet(t *testing.T) {
+	ctx := t.Context()
+	session, card := bugToolSession(t)
 	tools, err := session.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -123,24 +150,42 @@ func TestBugGet(t *testing.T) {
 		{map[string]any{"id": "#42", "withComments": true}, "", `[{"text":"Comment"}]`},
 		{map[string]any{"id": "42", "live": true}, `{"name":"Live"}`, `[{"text":"Comment"}]`},
 	} {
-		result, err := session.CallTool(ctx, &sdk.CallToolParams{Name: "bug_get", Arguments: tc.args})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if result.IsError || result.StructuredContent == nil {
-			t.Fatalf("bug_get(%v) = %+v", tc.args, result)
-		}
-		data, err := json.Marshal(result.StructuredContent)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var got server.BugContext
-		if err := json.Unmarshal(data, &got); err != nil {
-			t.Fatal(err)
-		}
+		got := callBugTool[server.BugContext](t, session, "bug_get", tc.args)
 		if got.Card.ID != card.ID || (got.Live != nil) != (tc.comments != "") ||
 			got.Live != nil && (string(got.Live.WorkItem) != tc.workItem || string(got.Live.Comments) != tc.comments) {
-			t.Fatalf("bug_get(%v) = %s", tc.args, data)
+			t.Fatalf("bug_get(%v) = %+v", tc.args, got)
 		}
+	}
+}
+
+func TestBugLinkWorkItem(t *testing.T) {
+	session, card := bugToolSession(t)
+	const tool = "bug_link_workitem"
+	for _, args := range []map[string]any{
+		{"bugId": "missing", "workspacePath": "/repo", "workItemId": "wi"},
+		{"bugId": card.ID, "workspacePath": "/repo", "workItemId": "  "},
+	} {
+		result, err := session.CallTool(t.Context(), &sdk.CallToolParams{Name: tool, Arguments: args})
+		if err != nil || !result.IsError {
+			t.Fatalf("%s(%v) = %+v, %v, want tool error", tool, args, result, err)
+		}
+	}
+	for _, args := range []map[string]any{
+		{"bugId": card.ID, "workspacePath": "/repo", "workItemId": "wi1", "title": "Fix layout"},
+		{"bugId": card.ID, "workspacePath": "/repo", "workItemId": "wi1"},
+		{"bugId": card.ID, "workspacePath": "/repo", "workItemId": "wi2"},
+	} {
+		got := callBugTool[store.BugCardWithLinks](t, session, tool, args)
+		if got.ID != card.ID || got.LinkedThreads == nil || len(got.LinkedWorkItems) == 0 || got.LinkedWorkItems[0].Title != "Fix layout" {
+			t.Fatalf("%s(%v) = %+v", tool, args, got)
+		}
+	}
+	got := callBugTool[server.BugContext](t, session, "bug_get", map[string]any{"id": card.ID})
+	want := []store.BugWorkItemLink{
+		{WorkspacePath: "/repo", WorkItemID: "wi1", Title: "Fix layout"},
+		{WorkspacePath: "/repo", WorkItemID: "wi2"},
+	}
+	if !slices.Equal(got.Card.LinkedWorkItems, want) {
+		t.Fatalf("bug_get links = %+v", got.Card.LinkedWorkItems)
 	}
 }

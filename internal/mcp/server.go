@@ -24,7 +24,7 @@ type projectList struct {
 func newServer(bridge *server.Bridge) *sdk.Server {
 	s := sdk.NewServer(&sdk.Implementation{Name: "jtao-bridge", Version: server.Version}, nil)
 	addTool(s, &sdk.Tool{
-		Name: "bug_list", Description: "List local bug cards and their linked jtao work items.",
+		Name: "bug_list", Description: "List local bug cards and their linked T3 threads and jtao work items.",
 		Annotations: &sdk.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ struct{}) (bugList, error) {
 		cards, err := bridge.ListBugs(ctx)
@@ -47,6 +47,9 @@ func newServer(bridge *server.Bridge) *sdk.Server {
 	addTool(s, &sdk.Tool{
 		Name: "bug_dispatch_fix", Description: "Launch a jtao Solo fix for a bug with a verified frontend root cause.",
 	}, bridge.DispatchFix)
+	addTool(s, &sdk.Tool{
+		Name: "bug_link_workitem", Description: "Link an existing jtao work item to a local bug card by bugId, workspacePath and workItemId. Repeat for each work item. Returns the updated card.",
+	}, bridge.LinkWorkItem)
 	addTool(s, &sdk.Tool{
 		Name: "bug_project_bind", Description: "Bind a Meegle story by URL, project key and story ID, or Feishu chat ID. Sync bugs unless syncAfterBind is false.",
 	}, bridge.BindProject)

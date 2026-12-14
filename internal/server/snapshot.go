@@ -125,7 +125,7 @@ type BugOverviewSnapshot struct {
 }
 
 func (b *Bridge) ListBugs(ctx context.Context) ([]store.BugCardWithLinks, error) {
-	return b.db.ListBugCardsWithLinks(ctx)
+	return b.db.ListBugBoard(ctx)
 }
 
 func (b *Bridge) ListProjects() []config.BugProjectConfig {
@@ -212,7 +212,11 @@ func (b *Bridge) DispatchFix(ctx context.Context, req bug.DispatchRequest) (stor
 
 func (b *Bridge) CardWithLinks(ctx context.Context, card store.BugCard) (store.BugCardWithLinks, error) {
 	links, err := b.db.ListBugWorkItemLinks(ctx, card.ID)
-	return store.NewBugCardWithLinks(card, links), err
+	if err != nil {
+		return store.BugCardWithLinks{}, err
+	}
+	threads, err := b.db.ListBugThreadLinks(ctx, card.ID)
+	return store.NewBugCardWithLinks(card, links, threads), err
 }
 
 func wireConfig(cfg config.Config) config.Config {

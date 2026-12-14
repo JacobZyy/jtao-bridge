@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -37,6 +38,10 @@ func (b *Bridge) Handler() http.Handler {
 	mux.HandleFunc("POST /api/bugs/sync", b.syncBugs)
 	mux.HandleFunc("POST /api/bugs/triage", b.triageBug)
 	mux.HandleFunc("POST /api/bugs/dispatch-fix", b.dispatchFix)
+	mux.HandleFunc("POST /api/bugs/threads/link", linkHandler(b.linkThread))
+	mux.HandleFunc("POST /api/bugs/threads/unlink", linkHandler(b.unlinkThread))
+	mux.HandleFunc("POST /api/bugs/workitems/link", linkHandler(b.LinkWorkItem))
+	mux.HandleFunc("POST /api/bugs/workitems/unlink", linkHandler(b.unlinkWorkItem))
 	mux.HandleFunc("POST /api/bugs/move", b.moveBug)
 	mux.HandleFunc("POST /api/bugs/resolve", b.resolveBug)
 	mux.HandleFunc("GET /api/bugs/config", func(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +54,17 @@ func (b *Bridge) Handler() http.Handler {
 	mux.HandleFunc("POST /api/bot/register/start", b.startBotRegistration)
 	mux.HandleFunc("GET /api/bot/register/status", b.botRegistrationStatus)
 	return mux
+}
+
+func linkHandler[T any](change func(context.Context, T) (store.BugCardWithLinks, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		req, ok := readRequest[T](w, r, false)
+		if !ok {
+			return
+		}
+		card, err := change(r.Context(), req)
+		writeResult(w, card, err)
+	}
 }
 
 func (b *Bridge) syncBugs(w http.ResponseWriter, r *http.Request) {
@@ -302,7 +318,7 @@ func writeResult(w http.ResponseWriter, result any, err error) {
 		writeJSON(w, http.StatusOK, result)
 	case errors.Is(err, sql.ErrNoRows), errors.Is(err, bug.ErrSyncProject), errors.Is(err, errBindingNotFound):
 		writeError(w, http.StatusNotFound, err)
-	case errors.Is(err, bug.ErrInvalidTransition), errors.Is(err, bug.ErrInvalidResolution),
+	case errors.Is(err, errInvalidLink), errors.Is(err, bug.ErrInvalidTransition), errors.Is(err, bug.ErrInvalidResolution),
 		errors.Is(err, bug.ErrUnsafeDispatch), errors.Is(err, bug.ErrInvalidDeliveryMode), errors.Is(err, errInvalidBinding):
 		writeError(w, http.StatusBadRequest, err)
 	case errors.Is(err, gateway.ErrHumanApprovalRequired):

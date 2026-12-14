@@ -40,6 +40,15 @@ type ChannelAdapter interface {
 	Reply(ctx context.Context, approval *HumanApprovalToken, messageID, text string) error
 }
 
+type ChatInfo struct {
+	ChatID string
+	Name   string
+}
+
+type ChatInfoLookup interface {
+	GetChatInfo(ctx context.Context, chatID string) (ChatInfo, error)
+}
+
 type EventStore interface {
 	CreateBotEvent(context.Context, store.BotEvent) (bool, error)
 	UpdateBotEvent(context.Context, store.BotEvent) error
@@ -49,18 +58,21 @@ type EventStore interface {
 type BugSpecialist func(context.Context, InboundEvent) (handled bool, err error)
 
 type Gateway struct {
-	ownerOpenID    string
-	allowedChatIDs []string
-	events         EventStore
-	specialist     BugSpecialist
+	currentConfig func() config.Config
+	events        EventStore
+	specialist    BugSpecialist
 }
 
 func New(cfg config.Config, events EventStore, specialist BugSpecialist) *Gateway {
+	snapshot := config.Config{OwnerOpenID: cfg.OwnerOpenID, AllowedChatIDs: cfg.EffectiveAllowedChatIDs()}
+	return NewWithConfig(func() config.Config { return snapshot }, events, specialist)
+}
+
+func NewWithConfig(currentConfig func() config.Config, events EventStore, specialist BugSpecialist) *Gateway {
 	return &Gateway{
-		ownerOpenID:    cfg.OwnerOpenID,
-		allowedChatIDs: slices.Clone(cfg.AllowedChatIDs),
-		events:         events,
-		specialist:     specialist,
+		currentConfig: currentConfig,
+		events:        events,
+		specialist:    specialist,
 	}
 }
 
@@ -114,15 +126,25 @@ func (g *Gateway) HandleInbound(ctx context.Context, event InboundEvent) error {
 }
 
 func (g *Gateway) accepts(event InboundEvent) bool {
-	if g.ownerOpenID == "" || event.Channel == "" || event.MessageID == "" {
+	cfg := g.currentConfig()
+	if cfg.OwnerOpenID == "" || event.Channel == "" || event.MessageID == "" {
 		return false
 	}
+	fromOwner := event.SenderOpenID == cfg.OwnerOpenID
 	switch event.ChatType {
 	case ChatGroup:
-		return event.ChatID != "" && slices.Contains(g.allowedChatIDs, event.ChatID) &&
-			slices.Contains(event.MentionOpenIDs, g.ownerOpenID)
+		if event.ChatID == "" {
+			return false
+		}
+		if fromOwner {
+			if _, _, isCommand := ParseControlCommand(event); isCommand {
+				return true
+			}
+		}
+		return slices.Contains(cfg.EffectiveAllowedChatIDs(), event.ChatID) &&
+			(slices.Contains(event.MentionOpenIDs, cfg.OwnerOpenID) || (fromOwner && len(event.MentionOpenIDs) > 0))
 	case ChatDirect:
-		return event.SenderOpenID == g.ownerOpenID
+		return fromOwner
 	default:
 		return false
 	}

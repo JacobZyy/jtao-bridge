@@ -33,21 +33,30 @@ const (
 )
 
 type Config struct {
-	OwnerOpenID     string             `json:"ownerOpenId"`
-	AllowedChatIDs  []string           `json:"allowedChatIds"`
-	ChannelMode     ChannelMode        `json:"channelMode"`
-	BotEnabled      bool               `json:"botEnabled"`
-	AutoDispatchFix bool               `json:"autoDispatchFix"`
-	Projects        []BugProjectConfig `json:"projects"`
+	OwnerOpenID         string             `json:"ownerOpenId"`
+	AllowedChatIDs      []string           `json:"allowedChatIds"`
+	ChannelMode         ChannelMode        `json:"channelMode"`
+	BotEnabled          bool               `json:"botEnabled"`
+	AutoDispatchFix     bool               `json:"autoDispatchFix"`
+	Projects            []BugProjectConfig `json:"projects"`
+	RepoResolverCommand []string           `json:"repoResolverCommand"`
+	WorkspaceRoots      []string           `json:"workspaceRoots"`
 }
 
 type BugProjectConfig struct {
 	ID                    string       `json:"id"`
 	Name                  string       `json:"name"`
 	MeegleProjectKey      string       `json:"meegleProjectKey"`
+	MeegleSimpleName      string       `json:"meegleSimpleName,omitempty"`
+	MeegleStoryID         string       `json:"meegleStoryId,omitempty"`
+	MeegleStoryName       string       `json:"meegleStoryName,omitempty"`
+	MeegleStoryURL        string       `json:"meegleStoryUrl,omitempty"`
+	MeegleStoryFieldKey   string       `json:"meegleStoryFieldKey,omitempty"`
 	FeishuChatIDs         []string     `json:"feishuChatIds"`
 	WorkspaceRoot         string       `json:"workspaceRoot"`
 	RepoRole              RepoRole     `json:"repoRole"`
+	TargetBranch          string       `json:"targetBranch,omitempty"`
+	BoundRepos            []BoundRepo  `json:"boundRepos,omitempty"`
 	OwnedPaths            []string     `json:"ownedPaths"`
 	APIClientPaths        []string     `json:"apiClientPaths"`
 	DeliveryMode          DeliveryMode `json:"deliveryMode"`
@@ -57,11 +66,22 @@ type BugProjectConfig struct {
 	Enabled               bool         `json:"enabled"`
 }
 
+type BoundRepo struct {
+	Name          string   `json:"name"`
+	WorkspaceRoot string   `json:"workspaceRoot,omitempty"`
+	Branch        string   `json:"branch,omitempty"`
+	RepoRole      RepoRole `json:"repoRole,omitempty"`
+	GitURL        string   `json:"gitUrl,omitempty"`
+	State         string   `json:"state,omitempty"`
+}
+
 func Default() Config {
 	return Config{
-		ChannelMode:    ChannelModeLarkCLI,
-		AllowedChatIDs: []string{},
-		Projects:       []BugProjectConfig{},
+		ChannelMode:         ChannelModeLarkCLI,
+		AllowedChatIDs:      []string{},
+		Projects:            []BugProjectConfig{},
+		RepoResolverCommand: []string{},
+		WorkspaceRoots:      []string{},
 	}
 }
 
@@ -178,6 +198,11 @@ func (cfg Config) Validate() error {
 	if err := validateChatIDs("allowedChatIds", cfg.AllowedChatIDs); err != nil {
 		return err
 	}
+	for i, root := range cfg.WorkspaceRoots {
+		if !filepath.IsAbs(root) {
+			return fmt.Errorf("workspaceRoots[%d] must be an absolute path", i)
+		}
+	}
 
 	projectIDs := make(map[string]struct{}, len(cfg.Projects))
 	for i, project := range cfg.Projects {
@@ -192,6 +217,26 @@ func (cfg Config) Validate() error {
 	return nil
 }
 
+func (cfg Config) EffectiveAllowedChatIDs() []string {
+	ids := make([]string, 0, len(cfg.AllowedChatIDs))
+	seen := make(map[string]struct{}, len(cfg.AllowedChatIDs))
+	add := func(chatIDs []string) {
+		for _, id := range chatIDs {
+			if _, exists := seen[id]; !exists {
+				seen[id] = struct{}{}
+				ids = append(ids, id)
+			}
+		}
+	}
+	add(cfg.AllowedChatIDs)
+	for _, project := range cfg.Projects {
+		if project.Enabled {
+			add(project.FeishuChatIDs)
+		}
+	}
+	return ids
+}
+
 func (project BugProjectConfig) validate() error {
 	if strings.TrimSpace(project.ID) == "" {
 		return errors.New("id is required")
@@ -202,7 +247,7 @@ func (project BugProjectConfig) validate() error {
 	if project.Enabled && strings.TrimSpace(project.MeegleProjectKey) == "" {
 		return errors.New("meegleProjectKey is required when enabled")
 	}
-	if (project.Enabled || project.WorkspaceRoot != "") && !filepath.IsAbs(project.WorkspaceRoot) {
+	if project.WorkspaceRoot != "" && !filepath.IsAbs(project.WorkspaceRoot) {
 		return errors.New("workspaceRoot must be an absolute path")
 	}
 	switch project.RepoRole {

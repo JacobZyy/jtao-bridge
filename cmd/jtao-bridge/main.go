@@ -38,7 +38,7 @@ func newRootCommand(runner larkreg.Runner) *cobra.Command {
 		}),
 	}
 	serve.Flags().StringVar(&addr, "addr", "127.0.0.1:0", "Loopback address to bind")
-	root.AddCommand(serve, newInitCommand(runner), newBotCommand(runner), newAuthCommand(runner), newDoctorCommand(), newBugCommand(), &cobra.Command{
+	root.AddCommand(serve, newInitCommand(runner), newBotCommand(runner), newAuthCommand(runner), newDoctorCommand(), newBugCommand(), newProjectCommand(), &cobra.Command{
 		Use: "mcp", Short: "Serve bug tools over MCP stdio", Args: cobra.NoArgs,
 		RunE: withBridge(func(cmd *cobra.Command, _ []string, bridge *server.Bridge) error {
 			return mcp.Run(cmd.Context(), bridge)

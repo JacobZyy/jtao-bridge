@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/JacobZyy/jtao-bridge/internal/config"
 )
 
 type runFunc func(context.Context, string, ...string) ([]byte, []byte, error)
@@ -38,13 +40,39 @@ func TestWorkItemCLIContracts(t *testing.T) {
 	if item, err := client.Create(t.Context(), req); err != nil || item.Status != "active" || item.ID != req.ID {
 		t.Fatalf("create = %+v, %v", item, err)
 	}
-	if result, err := client.RunSolo(t.Context(), workspace, req.ID); err != nil || result.Run.Status != WorkDone ||
+	if result, err := client.RunSolo(t.Context(), workspace, req.ID, SoloOptions{}); err != nil || result.Run.Status != WorkDone ||
 		result.Run.Worktree.IntegratedCommit != "abc0123" {
 		t.Fatalf("run = %+v, %v", result, err)
 	}
 	if status, err := client.Status(t.Context(), workspace, req.ID); err != nil || !status.Verified() ||
 		status.WorkItem.Nodes[0].Handoff.NextSteps[0] != "Reopen the form" {
 		t.Fatalf("status = %+v, %v", status, err)
+	}
+}
+
+func TestSoloOptionalFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts SoloOptions
+		args []string
+	}{
+		{"branch", SoloOptions{BaseRef: "release/2026"}, []string{"--base-ref", "release/2026"}},
+		{"mode", SoloOptions{DeliveryMode: config.DeliveryModeLocalOnly}, []string{"--delivery-mode", "local_only"}},
+		{"both", SoloOptions{BaseRef: "release/2026", DeliveryMode: config.DeliveryModeBranchRelease}, []string{"--base-ref", "release/2026", "--delivery-mode", "branch_release"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := append([]string{"solo", "run", "--work-item", "fix-1", "--worktree"}, tc.args...)
+			want = append(want, "--workspace", "/repo", "--json")
+			client := New("", runFunc(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+				if !slices.Equal(args, want) {
+					t.Errorf("jtao args = %q, want %q", args, want)
+				}
+				return []byte(`{"run":{"workItemId":"fix-1","status":"done"}}`), nil, nil
+			}))
+			if _, err := client.RunSolo(t.Context(), "/repo", "fix-1", tc.opts); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

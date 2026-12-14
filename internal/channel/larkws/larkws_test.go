@@ -27,6 +27,34 @@ func (f replyFunc) Reply(ctx context.Context, req *larkim.ReplyMessageReq, _ ...
 	return f(ctx, req)
 }
 
+type chatFunc func(context.Context, *larkim.GetChatReq) (*larkim.GetChatResp, error)
+
+func (f chatFunc) Get(ctx context.Context, req *larkim.GetChatReq, _ ...larkcore.RequestOptionFunc) (*larkim.GetChatResp, error) {
+	return f(ctx, req)
+}
+
+func TestGetChatInfo(t *testing.T) {
+	const chatID = "oc_group"
+	name := "Checkout QA"
+	adapter := NewWithClients(nil, nil)
+	adapter.chats = chatFunc(func(_ context.Context, req *larkim.GetChatReq) (*larkim.GetChatResp, error) {
+		if want := larkim.NewGetChatReqBuilder().ChatId(chatID).Build(); !reflect.DeepEqual(req, want) {
+			t.Fatal("SDK chat lookup did not use the requested chat ID")
+		}
+		return &larkim.GetChatResp{Data: &larkim.GetChatRespData{Name: &name}}, nil
+	})
+	got, err := adapter.GetChatInfo(t.Context(), chatID)
+	if err != nil || got != (gateway.ChatInfo{ChatID: chatID, Name: name}) {
+		t.Fatalf("chat info = %+v, %v", got, err)
+	}
+	adapter.chats = chatFunc(func(context.Context, *larkim.GetChatReq) (*larkim.GetChatResp, error) {
+		return &larkim.GetChatResp{CodeError: larkcore.CodeError{Code: 99991672, Msg: "permission denied"}}, nil
+	})
+	if _, err := adapter.GetChatInfo(t.Context(), chatID); err == nil || !strings.Contains(err.Error(), "99991672") {
+		t.Fatalf("chat lookup err = %v, want the SDK business error", err)
+	}
+}
+
 func TestListenDispatchesSDKMessageAndPropagatesCancellation(t *testing.T) {
 	const raw = `{
 		"schema":"2.0",

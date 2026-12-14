@@ -24,7 +24,7 @@ func (f classifyFunc) Classify(ctx context.Context, project config.BugProjectCon
 
 type workStub struct {
 	create func(context.Context, jtaocli.CreateRequest) (jtaocli.WorkItem, error)
-	run    func(context.Context, string, string) (jtaocli.SoloResult, error)
+	run    func(context.Context, string, string, jtaocli.SoloOptions) (jtaocli.SoloResult, error)
 	status func(context.Context, string, string) (jtaocli.WorkStatus, error)
 }
 
@@ -35,11 +35,11 @@ func (stub workStub) Create(ctx context.Context, req jtaocli.CreateRequest) (jta
 	return stub.create(ctx, req)
 }
 
-func (stub workStub) RunSolo(ctx context.Context, workspace, id string) (jtaocli.SoloResult, error) {
+func (stub workStub) RunSolo(ctx context.Context, workspace, id string, opts jtaocli.SoloOptions) (jtaocli.SoloResult, error) {
 	if stub.run == nil {
 		panic("unexpected solo run")
 	}
-	return stub.run(ctx, workspace, id)
+	return stub.run(ctx, workspace, id, opts)
 }
 
 func (stub workStub) Status(ctx context.Context, workspace, id string) (jtaocli.WorkStatus, error) {
@@ -100,6 +100,7 @@ func TestGatewaySpecialistIgnoresChatterAndDeduplicatesBugs(t *testing.T) {
 	for _, event := range []gateway.InboundEvent{
 		groupMessage("om_hello", "@Owner Thanks for the update"),
 		groupMessage("om_question", "@Owner Please explain HTTP 502"),
+		groupMessage("om_command", "@Owner /bind Checkout button is broken"),
 		groupMessage("om_bug", "@Owner Checkout button is broken\nStep 1: open a cart"),
 		groupMessage("om_bug", "@Owner Checkout button is broken\nStep 1: open a cart"),
 	} {
@@ -110,7 +111,7 @@ func TestGatewaySpecialistIgnoresChatterAndDeduplicatesBugs(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("triage calls = %d", calls)
 	}
-	for id, want := range map[string]string{"om_hello": "ignored", "om_question": "ignored", "om_bug": "handled"} {
+	for id, want := range map[string]string{"om_hello": "ignored", "om_question": "ignored", "om_command": "ignored", "om_bug": "handled"} {
 		event, err := engine.db.GetBotEvent(t.Context(), gateway.ChannelLarkIM, id)
 		if err != nil || event.Status != want {
 			t.Fatalf("event %s: %+v (%v), want %s", id, event, err, want)
@@ -198,7 +199,7 @@ func TestAutoDispatchAndReconcileVerifiedWorkItem(t *testing.T) {
 			}
 			return jtaocli.WorkItem{ID: req.ID, Title: req.Title, Status: "active"}, nil
 		},
-		run: func(ctx context.Context, workspace, id string) (jtaocli.SoloResult, error) {
+		run: func(ctx context.Context, workspace, id string, _ jtaocli.SoloOptions) (jtaocli.SoloResult, error) {
 			cards, err := engine.db.ListBugCards(ctx)
 			if err != nil || len(cards) != 1 || cards[0].ColumnStatus != store.ColumnFixing {
 				started <- errors.New("Solo invoked before fixing card was persisted")

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"os"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -80,8 +79,11 @@ func (b *Bridge) Close() error {
 	b.cancel()
 	b.waitForBotRegistration()
 	b.configMu.Lock()
-	b.stopBot()
+	botDone := b.botDone
 	b.configMu.Unlock()
+	if botDone != nil {
+		<-botDone
+	}
 	b.reconciler.Wait()
 	b.WaitForRuns()
 	return b.db.Close()
@@ -112,78 +114,82 @@ func (b *Bridge) currentConfig() config.Config {
 	return *b.config.Load()
 }
 
-// saveConfig runs under configMu so every successful write is also applied to the listener.
-func (b *Bridge) saveConfig(cfg config.Config) error {
+// saveConfig applies the write under configMu. Callers wait for a replaced listener after unlocking.
+func (b *Bridge) saveConfig(cfg config.Config) (<-chan struct{}, error) {
 	if err := config.Save(cfg); err != nil {
-		return err
+		return nil, err
 	}
-	b.applyConfig(cfg, false)
-	return nil
+	return b.applyConfig(cfg, false), nil
 }
 
 // applyConfig runs under configMu after persistence succeeds.
-func (b *Bridge) applyConfig(cfg config.Config, credentialsChanged bool) {
+func (b *Bridge) applyConfig(cfg config.Config, credentialsChanged bool) <-chan struct{} {
 	previous := b.currentConfig()
 	b.config.Store(&cfg)
-	if credentialsChanged || cfg.BotEnabled != previous.BotEnabled || cfg.ChannelMode != previous.ChannelMode ||
-		cfg.OwnerOpenID != previous.OwnerOpenID || !slices.Equal(cfg.AllowedChatIDs, previous.AllowedChatIDs) {
+	var stopped <-chan struct{}
+	if credentialsChanged || cfg.BotEnabled != previous.BotEnabled || cfg.ChannelMode != previous.ChannelMode {
 		if b.serving {
-			b.restartBot(cfg)
+			stopped = b.restartBot(cfg)
 		} else {
-			b.setLarkHealth(LarkHealth{Mode: cfg.ChannelMode})
+			b.setLarkHealth(b.ctx, LarkHealth{Mode: cfg.ChannelMode})
 		}
 	}
 	b.notify()
+	return stopped
 }
 
-func (b *Bridge) restartBot(cfg config.Config) {
-	b.stopBot()
-	b.setLarkHealth(LarkHealth{Mode: cfg.ChannelMode})
+func (b *Bridge) restartBot(cfg config.Config) <-chan struct{} {
+	previous := b.botDone
+	if b.botCancel != nil {
+		b.botCancel()
+		b.botCancel = nil
+	}
+	b.setLarkHealth(b.ctx, LarkHealth{Mode: cfg.ChannelMode})
 	if !cfg.BotEnabled || b.ctx.Err() != nil {
-		return
+		return previous
 	}
 	ctx, cancel := context.WithCancel(b.ctx)
 	done := make(chan struct{})
 	b.botCancel, b.botDone = cancel, done
 	go func() {
 		defer close(done)
+		// The old listener can still be saving an owner command under configMu.
+		if previous != nil {
+			<-previous
+		}
 		b.listen(ctx, cfg)
 	}()
+	return previous
 }
 
-func (b *Bridge) stopBot() {
-	if b.botCancel != nil {
-		b.botCancel()
-		<-b.botDone
-		b.botCancel, b.botDone = nil, nil
-	}
-}
-
-func (b *Bridge) listen(ctx context.Context, cfg config.Config) {
-	specialist := gateway.New(cfg, b.db, func(ctx context.Context, event gateway.InboundEvent) (bool, error) {
-		handled, err := b.engine.HandleInbound(ctx, event)
-		if handled {
-			b.notify()
-		}
-		return handled, err
-	})
-	for ctx.Err() == nil {
+func (b *Bridge) listen(listenerCtx context.Context, cfg config.Config) {
+	for listenerCtx.Err() == nil {
 		adapter, err := b.channel(cfg.ChannelMode)
 		if err == nil {
-			err = specialist.Run(ctx, adapter, func() {
-				b.setLarkHealth(LarkHealth{Mode: cfg.ChannelMode, Connected: true, Ready: true})
+			specialist := gateway.NewWithConfig(b.currentConfig, b.db, func(ctx context.Context, event gateway.InboundEvent) (bool, error) {
+				if handled, err := b.handleOwnerCommand(listenerCtx, adapter, event); handled {
+					return true, err
+				}
+				handled, err := b.engine.HandleInbound(ctx, event)
+				if handled {
+					b.notify()
+				}
+				return handled, err
+			})
+			err = specialist.Run(listenerCtx, adapter, func() {
+				b.setLarkHealth(listenerCtx, LarkHealth{Mode: cfg.ChannelMode, Connected: true, Ready: true})
 			})
 		}
-		if ctx.Err() != nil {
+		if listenerCtx.Err() != nil {
 			return
 		}
 		if err == nil {
 			err = errors.New("Feishu listener exited")
 		}
-		b.setLarkHealth(LarkHealth{Mode: cfg.ChannelMode, Error: err.Error()})
+		b.setLarkHealth(listenerCtx, LarkHealth{Mode: cfg.ChannelMode, Error: err.Error()})
 		retry := time.NewTimer(5 * time.Second)
 		select {
-		case <-ctx.Done():
+		case <-listenerCtx.Done():
 			retry.Stop()
 		case <-retry.C:
 		}
@@ -213,10 +219,10 @@ func (b *Bridge) Reply(ctx context.Context, approval *gateway.HumanApprovalToken
 	return adapter.Reply(ctx, approval, messageID, message)
 }
 
-func (b *Bridge) setLarkHealth(health LarkHealth) {
+func (b *Bridge) setLarkHealth(ctx context.Context, health LarkHealth) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.lark != health {
+	if ctx.Err() == nil && b.lark != health {
 		b.lark = health
 		b.notifyLocked()
 	}

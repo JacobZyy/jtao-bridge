@@ -68,17 +68,22 @@ func (b *Bridge) RegisterBot(ctx context.Context, opts BotRegistrationOptions, o
 		TenantBrand: cmp.Or(result.UserInfo.TenantBrand, opts.Brand, "feishu"),
 	}
 	b.configMu.Lock()
-	defer b.configMu.Unlock()
 	if err := ctx.Err(); err != nil {
+		b.configMu.Unlock()
 		return BotRegistrationSummary{}, registrationError(ctx, err)
 	}
 	cfg, err := config.SaveBotRegistration(summary.OwnerOpenID, config.Credentials{
 		LarkAppID: summary.AppID, LarkAppSecret: result.ClientSecret, TenantBrand: summary.TenantBrand,
 	})
 	if err != nil {
+		b.configMu.Unlock()
 		return BotRegistrationSummary{}, fmt.Errorf("save bot registration: %w", err)
 	}
-	b.applyConfig(cfg, true)
+	stopped := b.applyConfig(cfg, true)
+	b.configMu.Unlock()
+	if stopped != nil {
+		<-stopped
+	}
 	return summary, nil
 }
 

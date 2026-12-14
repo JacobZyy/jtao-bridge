@@ -37,7 +37,16 @@ func TestInboundAllowlistAndOpenIDs(t *testing.T) {
 		{name: "group chatter", chatType: gateway.ChatGroup, chatID: "oc_allowed", sender: "ou_reporter", mentions: []string{"ou_owner"}, content: "Hello", wantStatus: "ignored"},
 		{name: "group without mention", chatType: gateway.ChatGroup, chatID: "oc_allowed", sender: "ou_owner", content: "@ou_owner"},
 		{name: "group with name only", chatType: gateway.ChatGroup, chatID: "oc_allowed", sender: "ou_reporter", mentions: []string{"Owner"}},
+		{name: "owner mentions bot", chatType: gateway.ChatGroup, chatID: "oc_allowed", sender: "ou_owner", mentions: []string{"ou_bot"}, content: "Button is broken", wantStatus: "handled"},
+		{name: "reporter mentions bot", chatType: gateway.ChatGroup, chatID: "oc_allowed", sender: "ou_reporter", mentions: []string{"ou_bot"}, content: "Button is broken"},
 		{name: "group outside allowlist", chatType: gateway.ChatGroup, chatID: "oc_other", sender: "ou_owner", mentions: []string{"ou_owner"}},
+		{name: "owner binds unlisted group", chatType: gateway.ChatGroup, chatID: "oc_other", sender: "ou_owner", content: "/bind", wantStatus: "ignored"},
+		{name: "owner unbinds unlisted group", chatType: gateway.ChatGroup, chatID: "oc_other", sender: "ou_owner", content: "/unbind", wantStatus: "ignored"},
+		{name: "owner syncs unlisted group", chatType: gateway.ChatGroup, chatID: "oc_other", sender: "ou_owner", content: "@_user_1 /sync", wantStatus: "ignored"},
+		{name: "owner checks unlisted group", chatType: gateway.ChatGroup, chatID: "oc_other", sender: "ou_owner", content: `{"text":"@_user_1 /status"}`, wantStatus: "ignored"},
+		{name: "unknown command in unlisted group", chatType: gateway.ChatGroup, chatID: "oc_other", sender: "ou_owner", content: "/binding"},
+		{name: "non-owner command in unlisted group", chatType: gateway.ChatGroup, chatID: "oc_other", sender: "ou_reporter", mentions: []string{"ou_owner"}, content: "/bind"},
+		{name: "control command without group ID", chatType: gateway.ChatGroup, sender: "ou_owner", content: "/status"},
 		{name: "owner direct chat", chatType: gateway.ChatDirect, chatID: "oc_direct", sender: "ou_owner", content: "Button is broken", wantStatus: "handled"},
 		{name: "other direct chat", chatType: gateway.ChatDirect, chatID: "oc_allowed", sender: "ou_reporter", mentions: []string{"ou_owner"}},
 		{name: "unknown chat type", chatType: "unknown", chatID: "oc_allowed", sender: "ou_owner", mentions: []string{"ou_owner"}},
@@ -67,6 +76,30 @@ func TestInboundAllowlistAndOpenIDs(t *testing.T) {
 			}
 			if len(handled) != previousCalls+1 || err != nil || entry.Status != tt.wantStatus {
 				t.Fatalf("calls=%v, row status=%q err=%v; want status %q", handled, entry.Status, err, tt.wantStatus)
+			}
+		})
+	}
+}
+
+func TestParseControlCommand(t *testing.T) {
+	for _, tc := range []struct {
+		content, messageType string
+		cmd, args            string
+	}{
+		{content: " @_user_1 @_user_2： /bind\thttps://project.feishu.cn/demo/story/detail/42 ", cmd: "bind", args: "https://project.feishu.cn/demo/story/detail/42"},
+		{content: `{"text":"@_user_1 /sync project name"}`, messageType: "text", cmd: "sync", args: "project name"},
+		{content: "@_user_1\u3000/status", cmd: "status"},
+		{content: "/status\n current group", cmd: "status", args: "current group"},
+		{content: "/unbind", cmd: "unbind"},
+		{content: "please /bind"},
+		{content: "/status-update"},
+		{content: "/bind", messageType: "post"},
+		{content: "@_user_1"},
+	} {
+		t.Run(tc.content, func(t *testing.T) {
+			cmd, args, ok := gateway.ParseControlCommand(gateway.InboundEvent{Content: tc.content, MessageType: tc.messageType})
+			if cmd != tc.cmd || args != tc.args || ok != (tc.cmd != "") {
+				t.Fatalf("got (%q, %q, %t), want (%q, %q, %t)", cmd, args, ok, tc.cmd, tc.args, tc.cmd != "")
 			}
 		})
 	}

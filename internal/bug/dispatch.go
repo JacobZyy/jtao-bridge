@@ -115,7 +115,7 @@ func (e *Engine) dispatch(ctx context.Context, card store.BugCard, project confi
 	e.runs.Add(1)
 	go func() {
 		defer e.runs.Done()
-		e.runSolo(link)
+		e.runSolo(link, jtaocli.SoloOptions{BaseRef: project.TargetBranch, DeliveryMode: mode})
 	}()
 	return e.db.GetBugCard(ctx, card.ID)
 }
@@ -153,8 +153,8 @@ func fixObjective(card store.BugCard, project config.BugProjectConfig, mode conf
 	return objective + "\n\nVerified bug evidence\n" + string(evidence)
 }
 
-func (e *Engine) runSolo(link store.BugWorkItemLink) {
-	result, runErr := e.work.RunSolo(e.lifetime, link.WorkspacePath, link.WorkItemID)
+func (e *Engine) runSolo(link store.BugWorkItemLink, opts jtaocli.SoloOptions) {
+	result, runErr := e.work.RunSolo(e.lifetime, link.WorkspacePath, link.WorkItemID, opts)
 	unlock := e.lockCard(link.BugID)
 	defer unlock()
 	defer e.activeRuns.Delete(link.BugID)

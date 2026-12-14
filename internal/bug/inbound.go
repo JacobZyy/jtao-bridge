@@ -19,6 +19,9 @@ var (
 )
 
 func inboundReport(event gateway.InboundEvent) (boundary.Report, bool) {
+	if _, _, isCommand := gateway.ParseControlCommand(event); isCommand {
+		return boundary.Report{}, false
+	}
 	var content string
 	switch event.MessageType {
 	case "text", "":

@@ -138,6 +138,22 @@ func (c *Client) Update(ctx context.Context, approval *gateway.HumanApprovalToke
 	return err
 }
 
+// Local commands such as auth status and url decode return unwrapped JSON.
+func (c *Client) localJSON(ctx context.Context, result any, resource, operation string, flags ...string) error {
+	args := append([]string{resource, operation}, flags...)
+	stdout, stderr, err := c.runner.Run(ctx, c.binary, append(args, "--format", "json")...)
+	if err != nil {
+		if detail := strings.TrimSpace(string(stderr)); detail != "" {
+			err = fmt.Errorf("%w: %s", err, detail)
+		}
+		return fmt.Errorf("meegle %s %s: %w", resource, operation, err)
+	}
+	if err := json.Unmarshal(stdout, result); err != nil {
+		return fmt.Errorf("decode Meegle %s %s: %w", resource, operation, err)
+	}
+	return nil
+}
+
 func (c *Client) call(ctx context.Context, resource, operation string, params any) (json.RawMessage, error) {
 	request, err := json.Marshal(params)
 	if err != nil {

@@ -86,6 +86,37 @@ func TestResolutionApprovalExpiresWithUnusedWrites(t *testing.T) {
 	}
 }
 
+func TestOwnerCommandReplyIsScopedToOneMessage(t *testing.T) {
+	for _, tc := range []struct{ sender, owner, message string }{
+		{"ou_other", "ou_owner", "om_command"},
+		{"", "", "om_command"},
+		{"ou_owner", "ou_owner", ""},
+	} {
+		requireDenied(t, gateway.WithOwnerCommandReply(tc.sender, tc.owner, tc.message, func(*gateway.HumanApprovalToken) error {
+			t.Fatal("callback ran for an unauthorized command reply")
+			return nil
+		}))
+	}
+	var captured *gateway.HumanApprovalToken
+	failure := errors.New("reply transport error")
+	err := gateway.WithOwnerCommandReply("ou_owner", "ou_owner", "om_command", func(token *gateway.HumanApprovalToken) error {
+		captured = token
+		requireDenied(t, token.AuthorizeMeegleTransition("project", "42"))
+		requireDenied(t, token.AuthorizeMeegleUpdate("project", "42"))
+		requireDenied(t, token.AuthorizeResolution(gateway.ResolutionTarget{BugID: "bug", ReplyMessageID: "om_command"}))
+		requireDenied(t, token.AuthorizeFeishuReply("om_other"))
+		if err := token.AuthorizeFeishuReply("om_command"); err != nil {
+			t.Fatal(err)
+		}
+		requireDenied(t, token.AuthorizeFeishuReply("om_command"))
+		return failure
+	})
+	if !errors.Is(err, failure) {
+		t.Fatalf("callback error = %v, want %v", err, failure)
+	}
+	requireDenied(t, captured.AuthorizeFeishuReply("om_command"))
+}
+
 func requireDenied(t *testing.T, err error) {
 	t.Helper()
 	if !errors.Is(err, gateway.ErrHumanApprovalRequired) {

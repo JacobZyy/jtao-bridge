@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/JacobZyy/jtao-bridge/internal/channel"
+	"github.com/JacobZyy/jtao-bridge/internal/config"
 )
 
 const (
@@ -66,6 +67,11 @@ type SoloResult struct {
 	FinalNote string `json:"finalNote"`
 }
 
+type SoloOptions struct {
+	BaseRef      string
+	DeliveryMode config.DeliveryMode
+}
+
 type Client struct {
 	binary string
 	runner channel.Runner
@@ -96,12 +102,19 @@ func (c *Client) Create(ctx context.Context, req CreateRequest) (WorkItem, error
 }
 
 // RunSolo waits for the foreground jtao process. The engine owns its background lifecycle.
-func (c *Client) RunSolo(ctx context.Context, workspace, id string) (SoloResult, error) {
+func (c *Client) RunSolo(ctx context.Context, workspace, id string, opts SoloOptions) (SoloResult, error) {
 	var result SoloResult
 	if id == "" {
 		return result, errors.New("jtao solo run requires a work item ID")
 	}
-	err := c.call(ctx, workspace, &result, "solo", "run", "--work-item", id, "--worktree")
+	args := []string{"solo", "run", "--work-item", id, "--worktree"}
+	if opts.BaseRef != "" {
+		args = append(args, "--base-ref", opts.BaseRef)
+	}
+	if opts.DeliveryMode != "" {
+		args = append(args, "--delivery-mode", string(opts.DeliveryMode))
+	}
+	err := c.call(ctx, workspace, &result, args...)
 	if err == nil && (result.Run.WorkItemID != id || result.Run.Status == "") {
 		err = errors.New("jtao solo run returned no matching run status")
 	}

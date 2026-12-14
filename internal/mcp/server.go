@@ -5,12 +5,17 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/JacobZyy/jtao-bridge/internal/config"
 	"github.com/JacobZyy/jtao-bridge/internal/server"
 	"github.com/JacobZyy/jtao-bridge/internal/store"
 )
 
 type bugList struct {
 	Cards []store.BugCardWithLinks `json:"cards"`
+}
+
+type projectList struct {
+	Projects []config.BugProjectConfig `json:"projects"`
 }
 
 func newServer(bridge *server.Bridge) *sdk.Server {
@@ -31,6 +36,18 @@ func newServer(bridge *server.Bridge) *sdk.Server {
 	addTool(s, &sdk.Tool{
 		Name: "bug_dispatch_fix", Description: "Launch a jtao Solo fix for a bug with a verified frontend root cause.",
 	}, bridge.DispatchFix)
+	addTool(s, &sdk.Tool{
+		Name: "bug_project_bind", Description: "Bind a Meegle story by URL, project key and story ID, or Feishu chat ID. Sync bugs unless syncAfterBind is false.",
+	}, bridge.BindProject)
+	addTool(s, &sdk.Tool{
+		Name: "bug_project_unbind", Description: "Unbind a Feishu chat. Pass only projectId to disable the project and remove its chat bindings.",
+	}, bridge.UnbindProject)
+	addTool(s, &sdk.Tool{
+		Name: "bug_project_list", Description: "List configured bug projects, Feishu chats, stories, and repositories.",
+		Annotations: &sdk.ToolAnnotations{ReadOnlyHint: true},
+	}, func(_ context.Context, _ struct{}) (projectList, error) {
+		return projectList{Projects: bridge.ListProjects()}, nil
+	})
 	return s
 }
 

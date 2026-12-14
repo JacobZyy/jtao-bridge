@@ -31,7 +31,7 @@ type BoundaryClassifier interface {
 
 type WorkItems interface {
 	Create(context.Context, jtaocli.CreateRequest) (jtaocli.WorkItem, error)
-	RunSolo(context.Context, string, string) (jtaocli.SoloResult, error)
+	RunSolo(context.Context, string, string, jtaocli.SoloOptions) (jtaocli.SoloResult, error)
 	Status(context.Context, string, string) (jtaocli.WorkStatus, error)
 }
 

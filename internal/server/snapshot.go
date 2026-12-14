@@ -110,6 +110,10 @@ func (b *Bridge) ListBugs(ctx context.Context) ([]store.BugCardWithLinks, error)
 	return b.db.ListBugCardsWithLinks(ctx)
 }
 
+func (b *Bridge) ListProjects() []config.BugProjectConfig {
+	return wireConfig(b.currentConfig()).Projects
+}
+
 func (b *Bridge) Overview(ctx context.Context) (BugOverviewSnapshot, error) {
 	cards, err := b.ListBugs(ctx)
 	if err != nil {
@@ -133,7 +137,7 @@ func (b *Bridge) Overview(ctx context.Context) (BugOverviewSnapshot, error) {
 		}
 	}
 	return BugOverviewSnapshot{
-		GeneratedAt: time.Now().UTC(), Health: b.Health(ctx), Counts: counts, Projects: wireConfig(b.currentConfig()).Projects, Cards: cards,
+		GeneratedAt: time.Now().UTC(), Health: b.Health(ctx), Counts: counts, Projects: b.ListProjects(), Cards: cards,
 	}, nil
 }
 
@@ -143,13 +147,25 @@ type SyncResult struct {
 }
 
 func (b *Bridge) Sync(ctx context.Context, req bug.SyncRequest) (SyncResult, error) {
-	defer b.notify()
-	summary, err := b.engine.SyncMeegle(ctx, req, b.meegle)
+	summary, err := b.syncMeegle(ctx, req)
 	if err != nil {
 		return SyncResult{}, err
 	}
 	snapshot, err := b.Overview(ctx)
 	return SyncResult{Summary: summary, Snapshot: snapshot}, err
+}
+
+func (b *Bridge) syncMeegle(ctx context.Context, req bug.SyncRequest) (bug.SyncSummary, error) {
+	defer b.notify()
+	return b.engine.SyncMeegle(ctx, req, b.meegle)
+}
+
+func (b *Bridge) syncBoundProject(ctx context.Context, projectID string) bug.SyncSummary {
+	summary, err := b.syncMeegle(ctx, bug.SyncRequest{ProjectID: projectID})
+	if err != nil {
+		summary.Errors = append(summary.Errors, bug.SyncProjectError{ProjectID: projectID, Error: err.Error()})
+	}
+	return summary
 }
 
 func (b *Bridge) Triage(ctx context.Context, req bug.TriageRequest) (store.BugCardWithLinks, error) {
@@ -176,24 +192,21 @@ func (b *Bridge) CardWithLinks(ctx context.Context, card store.BugCard) (store.B
 }
 
 func wireConfig(cfg config.Config) config.Config {
-	if cfg.AllowedChatIDs == nil {
-		cfg.AllowedChatIDs = []string{}
-	}
-	if cfg.Projects == nil {
-		cfg.Projects = []config.BugProjectConfig{}
-	}
-	cfg.Projects = slices.Clone(cfg.Projects)
+	cfg.AllowedChatIDs = append([]string{}, cfg.AllowedChatIDs...)
+	cfg.RepoResolverCommand = append([]string{}, cfg.RepoResolverCommand...)
+	cfg.WorkspaceRoots = append([]string{}, cfg.WorkspaceRoots...)
+	cfg.Projects = append([]config.BugProjectConfig{}, cfg.Projects...)
 	for i := range cfg.Projects {
-		project := &cfg.Projects[i]
-		if project.FeishuChatIDs == nil {
-			project.FeishuChatIDs = []string{}
-		}
-		if project.OwnedPaths == nil {
-			project.OwnedPaths = []string{}
-		}
-		if project.APIClientPaths == nil {
-			project.APIClientPaths = []string{}
-		}
+		cfg.Projects[i] = wireProject(cfg.Projects[i])
 	}
 	return cfg
+}
+
+func wireProject(project config.BugProjectConfig) config.BugProjectConfig {
+	project.FeishuChatIDs = append([]string{}, project.FeishuChatIDs...)
+	project.OwnedPaths = append([]string{}, project.OwnedPaths...)
+	project.APIClientPaths = append([]string{}, project.APIClientPaths...)
+	project.BoundRepos = slices.Clone(project.BoundRepos)
+	project.MeegleRoleHints = slices.Clone(project.MeegleRoleHints)
+	return project
 }

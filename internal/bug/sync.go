@@ -18,7 +18,7 @@ const SyncAuditAction = "sync_meegle_bugs"
 var ErrSyncProject = errors.New("enabled Meegle project not found")
 
 type MeegleBugs interface {
-	ListBugs(ctx context.Context, projectKey, workItemType string) ([]meegle.Bug, error)
+	ListBugsWithOptions(ctx context.Context, opts meegle.ListBugsOptions) ([]meegle.Bug, error)
 }
 
 type SyncRequest struct {
@@ -69,7 +69,10 @@ func (e *Engine) SyncMeegle(ctx context.Context, req SyncRequest, source MeegleB
 func (e *Engine) syncProject(ctx context.Context, project config.BugProjectConfig, source MeegleBugs, summary *SyncSummary) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	items, err := source.ListBugs(ctx, project.MeegleProjectKey, project.MeegleBugType)
+	items, err := source.ListBugsWithOptions(ctx, meegle.ListBugsOptions{
+		ProjectKey: project.MeegleProjectKey, SimpleName: project.MeegleSimpleName, WorkItemType: project.MeegleBugType,
+		StoryFieldKey: project.MeegleStoryFieldKey, StoryName: project.MeegleStoryName,
+	})
 	if err != nil {
 		return err
 	}

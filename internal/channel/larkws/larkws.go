@@ -27,13 +27,19 @@ type IMClient interface {
 	Reply(context.Context, *larkim.ReplyMessageReq, ...larkcore.RequestOptionFunc) (*larkim.ReplyMessageResp, error)
 }
 
+type chatClient interface {
+	Get(context.Context, *larkim.GetChatReq, ...larkcore.RequestOptionFunc) (*larkim.GetChatResp, error)
+}
+
 type Adapter struct {
 	connect   ConnectionFactory
 	messages  IMClient
+	chats     chatClient
 	appSecret string
 }
 
 var _ gateway.ChannelAdapter = (*Adapter)(nil)
+var _ gateway.ChatInfoLookup = (*Adapter)(nil)
 
 func New(credentials config.Credentials) (*Adapter, error) {
 	appID, appSecret := credentials.LarkAppID, credentials.LarkAppSecret
@@ -48,6 +54,7 @@ func New(credentials config.Credentials) (*Adapter, error) {
 	adapter := NewWithClients(func(events *dispatcher.EventDispatcher, onReady func()) Connection {
 		return sdkws.NewClient(appID, appSecret, sdkws.WithDomain(domain), sdkws.WithEventHandler(events), sdkws.WithOnReady(onReady))
 	}, client.Im.Message)
+	adapter.chats = client.Im.Chat
 	adapter.appSecret = appSecret
 	return adapter, nil
 }
@@ -90,6 +97,27 @@ func (a *Adapter) Reply(ctx context.Context, approval *gateway.HumanApprovalToke
 		return a.redactSDKError(fmt.Errorf("Feishu IM reply failed (%d): %s", result.Code, result.Msg))
 	}
 	return nil
+}
+
+func (a *Adapter) GetChatInfo(ctx context.Context, chatID string) (gateway.ChatInfo, error) {
+	if a.chats == nil {
+		return gateway.ChatInfo{}, errors.New("Feishu chat lookup is unavailable")
+	}
+	req := larkim.NewGetChatReqBuilder().ChatId(chatID).Build()
+	result, err := a.chats.Get(ctx, req)
+	if err != nil {
+		return gateway.ChatInfo{}, fmt.Errorf("Feishu IM get chat: %w", a.redactSDKError(err))
+	}
+	if result == nil {
+		return gateway.ChatInfo{}, errors.New("Feishu IM get chat returned no result")
+	}
+	if !result.Success() {
+		return gateway.ChatInfo{}, a.redactSDKError(fmt.Errorf("Feishu IM get chat failed (%d): %s", result.Code, result.Msg))
+	}
+	if result.Data == nil {
+		return gateway.ChatInfo{}, errors.New("Feishu IM get chat returned no data")
+	}
+	return gateway.ChatInfo{ChatID: chatID, Name: larkcore.StringValue(result.Data.Name)}, nil
 }
 
 // SDK errors can contain upstream response text and reach the bridge's HTTP responses.

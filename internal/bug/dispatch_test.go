@@ -22,7 +22,10 @@ func TestDispatchVerifiesWorkspaceOverrideBeforeCreatingWork(t *testing.T) {
 			}
 			return jtaocli.WorkItem{ID: req.ID, Title: req.Title, Status: "active"}, nil
 		},
-		run: func(_ context.Context, _, id string) (jtaocli.SoloResult, error) {
+		run: func(_ context.Context, _, id string, opts jtaocli.SoloOptions) (jtaocli.SoloResult, error) {
+			if opts.BaseRef != "release/v2" || opts.DeliveryMode != config.DeliveryModeBranchRelease {
+				t.Errorf("Solo options = %+v", opts)
+			}
 			var result jtaocli.SoloResult
 			result.Run.WorkItemID, result.Run.Status = id, jtaocli.WorkDone
 			return result, nil
@@ -39,6 +42,7 @@ func TestDispatchVerifiesWorkspaceOverrideBeforeCreatingWork(t *testing.T) {
 	override := cfg.Projects[0]
 	override.ID = "web-v2"
 	override.WorkspaceRoot = t.TempDir()
+	override.TargetBranch = "release/v2"
 	cfg.Projects = append(cfg.Projects, override)
 	engine.currentConfig = func() config.Config { return cfg }
 	got, err := engine.DispatchFix(t.Context(), DispatchRequest{
@@ -49,6 +53,19 @@ func TestDispatchVerifiesWorkspaceOverrideBeforeCreatingWork(t *testing.T) {
 		t.Fatalf("dispatch override = %+v, %v", got, err)
 	}
 	waitForSolo(t, engine, card.ID)
+}
+
+func TestDispatchRequiresLocalMappingForStory(t *testing.T) {
+	engine, cfg := engineFixture(t, false, nil, nil)
+	cfg.Projects[0].WorkspaceRoot = ""
+	cfg.Projects[0].MeegleStoryID = "42"
+	card := addCard(t, engine, cfg, store.ColumnTriaging)
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.DispatchFix(t.Context(), DispatchRequest{BugID: card.ID}); !errors.Is(err, ErrUnsafeDispatch) {
+		t.Fatalf("dispatch without a local mapping = %v, want %v", err, ErrUnsafeDispatch)
+	}
 }
 
 func TestDispatchFailureIsRecordedWithoutLosingTheIMReport(t *testing.T) {

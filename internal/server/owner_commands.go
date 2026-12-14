@@ -1,0 +1,125 @@
+package server
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/JacobZyy/jtao-bridge/internal/bug"
+	"github.com/JacobZyy/jtao-bridge/internal/config"
+	"github.com/JacobZyy/jtao-bridge/internal/gateway"
+)
+
+func (b *Bridge) handleOwnerCommand(ctx context.Context, adapter gateway.ChannelAdapter, event gateway.InboundEvent) (bool, error) {
+	ownerID := b.currentConfig().OwnerOpenID
+	if ownerID == "" || event.SenderOpenID != ownerID {
+		return false, nil
+	}
+	command, args, ok := gateway.ParseControlCommand(event)
+	if !ok {
+		return false, nil
+	}
+	return true, gateway.WithOwnerCommandReply(event.SenderOpenID, ownerID, event.MessageID, func(approval *gateway.HumanApprovalToken) error {
+		message := b.ownerCommandMessage(ctx, adapter, event.ChatID, command, args)
+		return adapter.Reply(ctx, approval, event.MessageID, message)
+	})
+}
+
+func (b *Bridge) ownerCommandMessage(ctx context.Context, adapter gateway.ChannelAdapter, chatID, command, args string) string {
+	switch command {
+	case "bind":
+		req := BindRequest{ChatID: chatID}
+		if strings.Contains(args, "://") {
+			req.StoryURL = args
+		} else {
+			req.StoryID = args
+		}
+		result, err := b.bindProject(ctx, req, adapter)
+		if err != nil {
+			if errors.Is(err, errStoryDiscovery) {
+				return fmt.Sprintf("Bind failed. %v\nUse /bind <Meegle story URL> to select the story.", err)
+			}
+			return fmt.Sprintf("Bind failed. %v", err)
+		}
+		return result.Message
+	case "unbind":
+		result, err := b.UnbindProject(ctx, UnbindRequest{ChatID: chatID})
+		if err != nil {
+			return fmt.Sprintf("Unbind failed. %v", err)
+		}
+		return result.Message
+	case "sync":
+		var summary bug.SyncSummary
+		for _, project := range b.chatProjects(chatID) {
+			if !project.Enabled {
+				continue
+			}
+			result := b.syncBoundProject(ctx, project.ID)
+			summary.Projects++
+			summary.Created += result.Created
+			summary.Updated += result.Updated
+			summary.Unchanged += result.Unchanged
+			summary.Errors = append(summary.Errors, result.Errors...)
+		}
+		if summary.Projects != 0 {
+			return describeSync(summary)
+		}
+	case "status":
+		var descriptions []string
+		for _, project := range b.chatProjects(chatID) {
+			description := describeProject(project)
+			if !project.Enabled {
+				description += " · disabled"
+			}
+			descriptions = append(descriptions, description)
+		}
+		if len(descriptions) != 0 {
+			return strings.Join(descriptions, "\n")
+		}
+	}
+	return "Use /bind <Meegle story URL> to bind this chat."
+}
+
+func (b *Bridge) chatProjects(chatID string) []config.BugProjectConfig {
+	var projects []config.BugProjectConfig
+	for _, project := range b.currentConfig().Projects {
+		if slices.Contains(project.FeishuChatIDs, chatID) {
+			projects = append(projects, project)
+		}
+	}
+	return projects
+}
+
+func describeProject(project config.BugProjectConfig) string {
+	message := project.Name
+	if project.MeegleStoryName != "" && project.MeegleStoryName != project.Name {
+		message += " / " + project.MeegleStoryName
+	}
+	if project.MeegleStoryID != "" {
+		message += " (#" + project.MeegleStoryID + ")"
+	}
+	if project.WorkspaceRoot == "" {
+		return message + " · local workspace unassigned"
+	}
+	name := filepath.Base(project.WorkspaceRoot)
+	for _, repo := range project.BoundRepos {
+		if repo.WorkspaceRoot == project.WorkspaceRoot {
+			name = cmp.Or(repo.Name, name)
+			break
+		}
+	}
+	return fmt.Sprintf("%s · %s (%s) · branch %s", message, name, project.WorkspaceRoot, cmp.Or(project.TargetBranch, "HEAD"))
+}
+
+func describeSync(summary bug.SyncSummary) string {
+	message := fmt.Sprintf("Sync processed %d bugs (%d created, %d updated, %d unchanged).",
+		summary.Created+summary.Updated+summary.Unchanged, summary.Created, summary.Updated, summary.Unchanged)
+	if len(summary.Errors) != 0 {
+		message += fmt.Sprintf(" Sync errors for %d projects. %s", len(summary.Errors), summary.Errors[0].Error)
+	}
+	return message
+}

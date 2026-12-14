@@ -40,6 +40,8 @@ func (b *Bridge) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, wireConfig(b.currentConfig()))
 	})
 	mux.HandleFunc("POST /api/bugs/config", b.updateConfig)
+	mux.HandleFunc("POST /api/bugs/projects/bind", b.bindBugProject)
+	mux.HandleFunc("POST /api/bugs/projects/unbind", b.unbindBugProject)
 	mux.HandleFunc("POST /api/bot/toggle", b.toggleBot)
 	mux.HandleFunc("POST /api/bot/register/start", b.startBotRegistration)
 	mux.HandleFunc("GET /api/bot/register/status", b.botRegistrationStatus)
@@ -129,18 +131,19 @@ func (b *Bridge) resolveBug(w http.ResponseWriter, r *http.Request) {
 
 func (b *Bridge) updateConfig(w http.ResponseWriter, r *http.Request) {
 	patch, ok := readRequest[struct {
-		OwnerOpenID     *string                    `json:"ownerOpenId"`
-		AllowedChatIDs  *[]string                  `json:"allowedChatIds"`
-		ChannelMode     *config.ChannelMode        `json:"channelMode"`
-		BotEnabled      *bool                      `json:"botEnabled"`
-		AutoDispatchFix *bool                      `json:"autoDispatchFix"`
-		Projects        *[]config.BugProjectConfig `json:"projects"`
+		OwnerOpenID         *string                    `json:"ownerOpenId"`
+		AllowedChatIDs      *[]string                  `json:"allowedChatIds"`
+		ChannelMode         *config.ChannelMode        `json:"channelMode"`
+		BotEnabled          *bool                      `json:"botEnabled"`
+		AutoDispatchFix     *bool                      `json:"autoDispatchFix"`
+		Projects            *[]config.BugProjectConfig `json:"projects"`
+		RepoResolverCommand *[]string                  `json:"repoResolverCommand"`
+		WorkspaceRoots      *[]string                  `json:"workspaceRoots"`
 	}](w, r, false)
 	if !ok {
 		return
 	}
 	b.configMu.Lock()
-	defer b.configMu.Unlock()
 	cfg := b.currentConfig()
 	if patch.OwnerOpenID != nil {
 		cfg.OwnerOpenID = *patch.OwnerOpenID
@@ -160,11 +163,41 @@ func (b *Bridge) updateConfig(w http.ResponseWriter, r *http.Request) {
 	if patch.Projects != nil {
 		cfg.Projects = *patch.Projects
 	}
+	if patch.RepoResolverCommand != nil {
+		cfg.RepoResolverCommand = *patch.RepoResolverCommand
+	}
+	if patch.WorkspaceRoots != nil {
+		cfg.WorkspaceRoots = *patch.WorkspaceRoots
+	}
 	if err := cfg.Validate(); err != nil {
+		b.configMu.Unlock()
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	writeResult(w, wireConfig(cfg), b.saveConfig(cfg))
+	stopped, err := b.saveConfig(cfg)
+	b.configMu.Unlock()
+	if stopped != nil {
+		<-stopped
+	}
+	writeResult(w, wireConfig(cfg), err)
+}
+
+func (b *Bridge) bindBugProject(w http.ResponseWriter, r *http.Request) {
+	req, ok := readRequest[BindRequest](w, r, false)
+	if !ok {
+		return
+	}
+	result, err := b.BindProject(r.Context(), req)
+	writeResult(w, result, err)
+}
+
+func (b *Bridge) unbindBugProject(w http.ResponseWriter, r *http.Request) {
+	req, ok := readRequest[UnbindRequest](w, r, false)
+	if !ok {
+		return
+	}
+	result, err := b.UnbindProject(r.Context(), req)
+	writeResult(w, result, err)
 }
 
 func (b *Bridge) toggleBot(w http.ResponseWriter, r *http.Request) {
@@ -179,14 +212,19 @@ func (b *Bridge) toggleBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b.configMu.Lock()
-	defer b.configMu.Unlock()
 	cfg := b.currentConfig()
 	cfg.BotEnabled = *input.Enabled
 	if err := cfg.Validate(); err != nil {
+		b.configMu.Unlock()
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	writeResult(w, input, b.saveConfig(cfg))
+	stopped, err := b.saveConfig(cfg)
+	b.configMu.Unlock()
+	if stopped != nil {
+		<-stopped
+	}
+	writeResult(w, input, err)
 }
 
 func requireBugID(w http.ResponseWriter, bugID string) bool {
@@ -247,10 +285,10 @@ func writeResult(w http.ResponseWriter, result any, err error) {
 	switch {
 	case err == nil:
 		writeJSON(w, http.StatusOK, result)
-	case errors.Is(err, sql.ErrNoRows), errors.Is(err, bug.ErrSyncProject):
+	case errors.Is(err, sql.ErrNoRows), errors.Is(err, bug.ErrSyncProject), errors.Is(err, errBindingNotFound):
 		writeError(w, http.StatusNotFound, err)
 	case errors.Is(err, bug.ErrInvalidTransition), errors.Is(err, bug.ErrInvalidResolution),
-		errors.Is(err, bug.ErrUnsafeDispatch), errors.Is(err, bug.ErrInvalidDeliveryMode):
+		errors.Is(err, bug.ErrUnsafeDispatch), errors.Is(err, bug.ErrInvalidDeliveryMode), errors.Is(err, errInvalidBinding):
 		writeError(w, http.StatusBadRequest, err)
 	case errors.Is(err, gateway.ErrHumanApprovalRequired):
 		writeError(w, http.StatusForbidden, err)

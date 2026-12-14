@@ -149,6 +149,9 @@ func TestHealthAndOverviewWireShape(t *testing.T) {
 
 func TestSyncImportsAndRefreshesMeegleBugs(t *testing.T) {
 	b := bridgeFixture(t)
+	post(t, b, "/api/bugs/config", `{"projects":[{"id":"web","name":"Frontend","meegleProjectKey":"frontend",
+		"meegleSimpleName":"product","meegleStoryId":"42","meegleStoryName":"Team's story","meegleStoryFieldKey":"story_field",
+		"repoRole":"frontend","deliveryMode":"local_only","meegleBugType":"issue","enabled":true}]}`, http.StatusOK)
 	firstPage := make([]map[string]any, 50)
 	for i := range firstPage {
 		firstPage[i] = map[string]any{"work_item_id": 9007199254740993 + int64(i), "name": "Button layout", "description": "Layout moves"}
@@ -171,7 +174,7 @@ func TestSyncImportsAndRefreshesMeegleBugs(t *testing.T) {
 			return nil, nil, fmt.Errorf("project key = %q", req.ProjectKey)
 		}
 		if req.SessionID == "" {
-			if !strings.Contains(req.MQL, "`frontend`.`issue`") {
+			if !strings.Contains(req.MQL, "`frontend`.`issue` WHERE `story_field` = 'Team''s story' AND `archiving_date` IS NULL") {
 				return nil, nil, fmt.Errorf("unexpected MQL %q", req.MQL)
 			}
 			rows, _ := json.Marshal(firstPage)
@@ -189,7 +192,8 @@ func TestSyncImportsAndRefreshesMeegleBugs(t *testing.T) {
 		t.Fatalf("sync summary = %+v, counts = %+v, health = %+v", result.Summary, result.Snapshot.Counts, result.Snapshot.Health)
 	}
 	card, err := b.db.GetBugCardByMeegleWorkItem(t.Context(), "frontend", "9007199254740993")
-	if err != nil || card.SourceType != store.SourceMeegle {
+	if err != nil || card.SourceType != store.SourceMeegle || card.WorkspaceRoot != "" ||
+		card.MeegleURL != "https://project.feishu.cn/product/issue/detail/9007199254740993" {
 		t.Fatalf("imported card = %+v, err = %v", card, err)
 	}
 	card.ColumnStatus = store.ColumnPendingVerify
@@ -224,7 +228,7 @@ func (work *testWorkItems) Create(_ context.Context, req jtaocli.CreateRequest) 
 	return jtaocli.WorkItem{ID: req.ID, Title: req.Title}, nil
 }
 
-func (work *testWorkItems) RunSolo(ctx context.Context, workspace, id string) (jtaocli.SoloResult, error) {
+func (work *testWorkItems) RunSolo(ctx context.Context, workspace, id string, _ jtaocli.SoloOptions) (jtaocli.SoloResult, error) {
 	work.started <- id
 	<-ctx.Done()
 	return jtaocli.SoloResult{}, ctx.Err()
@@ -394,14 +398,74 @@ func TestConcurrentResolutionClaimsAcrossBridgeInstances(t *testing.T) {
 type testListener struct {
 	started chan struct{}
 	stopped chan struct{}
+	handler chan gateway.EventHandler
 }
 
-func (listener testListener) Listen(ctx context.Context, ready func(), _ gateway.EventHandler) error {
+func (listener testListener) Listen(ctx context.Context, ready func(), handle gateway.EventHandler) error {
 	ready()
 	close(listener.started)
+	if listener.handler != nil {
+		listener.handler <- handle
+	}
 	<-ctx.Done()
 	close(listener.stopped)
 	return ctx.Err()
+}
+
+func TestGatewayAppliesConfigWithoutRestartingListener(t *testing.T) {
+	b := bridgeFixture(t)
+	b.serving = true
+	listener := testListener{started: make(chan struct{}), stopped: make(chan struct{}), handler: make(chan gateway.EventHandler, 1)}
+	var starts atomic.Int32
+	b.channel = func(config.ChannelMode) (gateway.ChannelAdapter, error) {
+		if starts.Add(1) != 1 {
+			return nil, errors.New("unexpected listener restart")
+		}
+		return listener, nil
+	}
+	post(t, b, "/api/bugs/config", `{"channelMode":"sdk_ws","botEnabled":true}`, http.StatusOK)
+	var handle gateway.EventHandler
+	select {
+	case handle = <-listener.handler:
+	case <-time.After(3 * time.Second):
+		t.Fatal("listener did not start")
+	}
+	send := func(messageID string) {
+		t.Helper()
+		err := handle(t.Context(), gateway.InboundEvent{
+			Channel: gateway.ChannelLarkIM, ChatType: gateway.ChatGroup, ChatID: "oc_bound", MessageID: messageID,
+			SenderOpenID: "ou_owner", MentionOpenIDs: []string{"ou_bot"}, Content: "Hello",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	send("before")
+	post(t, b, "/api/bugs/config", `{"projects":[{"id":"story","name":"Story","meegleProjectKey":"project",
+		"feishuChatIds":["oc_bound"],"repoRole":"backend","deliveryMode":"local_only","enabled":true}]}`, http.StatusOK)
+	send("bound")
+	post(t, b, "/api/bugs/config", `{"projects":[]}`, http.StatusOK)
+	send("unbound")
+	post(t, b, "/api/bugs/config", `{"allowedChatIds":["oc_bound"]}`, http.StatusOK)
+	send("explicit")
+
+	select {
+	case <-listener.stopped:
+		t.Fatal("allowlist change stopped the listener")
+	default:
+	}
+	events, err := b.db.ListBotEvents(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, event := range events {
+		got[event.MessageID] = event.Status
+	}
+	want := map[string]string{"bound": "ignored", "explicit": "ignored"}
+	if starts.Load() != 1 || !reflect.DeepEqual(got, want) {
+		t.Fatalf("listener starts = %d, events = %v, want %v", starts.Load(), got, want)
+	}
 }
 
 func (testListener) Reply(context.Context, *gateway.HumanApprovalToken, string, string) error {

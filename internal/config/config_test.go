@@ -54,6 +54,19 @@ func TestLoadAndSave(t *testing.T) {
 	want.BotEnabled = true
 	want.AutoDispatchFix = true
 	want.Projects = []BugProjectConfig{testProject(filepath.Join(home, "repo"))}
+	want.RepoResolverCommand = []string{"resolve-repo", "--json"}
+	want.WorkspaceRoots = []string{home}
+	project := &want.Projects[0]
+	project.MeegleSimpleName = "product"
+	project.MeegleStoryID = "7207188230"
+	project.MeegleStoryName = "Checkout"
+	project.MeegleStoryURL = "https://project.feishu.cn/product/story/detail/7207188230"
+	project.MeegleStoryFieldKey = "_field_linked_story"
+	project.TargetBranch = "release"
+	project.BoundRepos = []BoundRepo{{
+		Name: "repo", WorkspaceRoot: project.WorkspaceRoot, Branch: "release", RepoRole: RepoRoleFrontend,
+		GitURL: "https://git.example.invalid/team/repo", State: "mapped",
+	}}
 	if err := Save(want); err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +83,11 @@ func TestLoadAndSave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{`"ownerOpenId"`, `"allowedChatIds"`, `"channelMode"`, `"meegleProjectKey"`, `"feishuChatIds"`} {
+	for _, field := range []string{
+		`"ownerOpenId"`, `"allowedChatIds"`, `"channelMode"`, `"meegleProjectKey"`, `"feishuChatIds"`,
+		`"repoResolverCommand"`, `"workspaceRoots"`, `"meegleSimpleName"`, `"meegleStoryId"`, `"meegleStoryName"`,
+		`"meegleStoryUrl"`, `"meegleStoryFieldKey"`, `"targetBranch"`, `"boundRepos"`, `"branch"`, `"gitUrl"`, `"state"`,
+	} {
 		if !strings.Contains(string(data), field) {
 			t.Errorf("config is missing JSON field %s", field)
 		}
@@ -132,6 +149,8 @@ func TestValidate(t *testing.T) {
 	}{
 		{"ownerOpenId", func(c *Config) { c.OwnerOpenID = " ou_owner" }},
 		{"allowedChatIds", func(c *Config) { c.AllowedChatIDs = []string{" "} }},
+		{"workspaceRoots[1]", func(c *Config) { c.WorkspaceRoots = []string{root, "relative/parent"} }},
+		{"workspaceRoots[0]", func(c *Config) { c.WorkspaceRoots = []string{""} }},
 		{"id is required", func(c *Config) { c.Projects[0].ID = "" }},
 		{"name is required", func(c *Config) { c.Projects[0].Name = "" }},
 		{"meegleProjectKey", func(c *Config) { c.Projects[0].MeegleProjectKey = "" }},
@@ -157,6 +176,35 @@ func TestValidate(t *testing.T) {
 	cfg.OwnerOpenID = "ou_owner"
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("valid owner-only bot: %v", err)
+	}
+	cfg.Projects = []BugProjectConfig{testProject("")}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("enabled project without a local repo: %v", err)
+	}
+	cfg.Projects[0].Enabled = false
+	cfg.Projects[0].WorkspaceRoot = "relative/repo"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "workspaceRoot") {
+		t.Fatalf("relative root on a disabled project: %v", err)
+	}
+}
+
+func TestEffectiveAllowedChatIDs(t *testing.T) {
+	cfg := Config{
+		AllowedChatIDs: []string{"oc_explicit", "oc_shared", "oc_explicit"},
+		Projects: []BugProjectConfig{
+			{Enabled: true, FeishuChatIDs: []string{"oc_shared", "oc_first", "oc_first"}},
+			{Enabled: false, FeishuChatIDs: []string{"oc_disabled"}},
+			{Enabled: true, FeishuChatIDs: []string{"oc_second", "oc_first"}},
+		},
+	}
+	want := []string{"oc_explicit", "oc_shared", "oc_first", "oc_second"}
+	got := cfg.EffectiveAllowedChatIDs()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("allowed chats = %v, want %v", got, want)
+	}
+	got[0] = "oc_changed"
+	if cfg.AllowedChatIDs[0] != "oc_explicit" {
+		t.Fatal("computed allowlist aliases config")
 	}
 }
 

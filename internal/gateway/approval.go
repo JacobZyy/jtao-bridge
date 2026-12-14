@@ -18,8 +18,8 @@ type ResolutionTarget struct {
 	ReplyMessageID string
 }
 
-// HumanApprovalToken authorizes one resolution. Each approved write can be
-// attempted once during that resolution, including when its transport fails.
+// HumanApprovalToken authorizes target-bound writes for one human action.
+// Each approved write can be attempted once, including when its transport fails.
 type HumanApprovalToken struct {
 	approval *resolutionApproval
 }
@@ -47,7 +47,7 @@ func WithHTTPResolution(req *http.Request, target ResolutionTarget, resolve func
 	if req == nil || req.Method != http.MethodPost || req.URL == nil || req.URL.Path != "/api/bugs/resolve" {
 		return fmt.Errorf("%w: expected POST /api/bugs/resolve", ErrHumanApprovalRequired)
 	}
-	return withResolution(req.Context(), target, resolve)
+	return withApproval(req.Context(), target, resolve)
 }
 
 // WithCLIResolution is called by bug resolve after parsing the --yes flag.
@@ -55,10 +55,18 @@ func WithCLIResolution(ctx context.Context, yes bool, target ResolutionTarget, r
 	if !yes {
 		return fmt.Errorf("%w: bug resolve requires --yes", ErrHumanApprovalRequired)
 	}
-	return withResolution(ctx, target, resolve)
+	return withApproval(ctx, target, resolve)
 }
 
-func withResolution(ctx context.Context, target ResolutionTarget, resolve func(*HumanApprovalToken) error) error {
+// WithOwnerCommandReply authorizes a single reply to the owner's command message.
+func WithOwnerCommandReply(senderOpenID, ownerOpenID, messageID string, fn func(*HumanApprovalToken) error) error {
+	if senderOpenID == "" || senderOpenID != ownerOpenID || messageID == "" {
+		return ErrHumanApprovalRequired
+	}
+	return withApproval(context.Background(), ResolutionTarget{ReplyMessageID: messageID}, fn)
+}
+
+func withApproval(ctx context.Context, target ResolutionTarget, fn func(*HumanApprovalToken) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -68,7 +76,7 @@ func withResolution(ctx context.Context, target ResolutionTarget, resolve func(*
 		approval.closed = true
 		approval.mu.Unlock()
 	}()
-	return resolve(&HumanApprovalToken{approval: approval})
+	return fn(&HumanApprovalToken{approval: approval})
 }
 
 func (token *HumanApprovalToken) AuthorizeMeegleTransition(projectKey, workItemID string) error {

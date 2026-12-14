@@ -23,18 +23,20 @@ type Report struct {
 }
 
 type Result struct {
-	Verdict             store.BoundaryVerdict `json:"verdict"`
-	Reason              string                `json:"reason"`
-	Summary             string                `json:"summary"`
-	TargetWorkspaceRoot string                `json:"targetWorkspaceRoot,omitempty"`
-	EvidenceRefs        []string              `json:"evidenceRefs"`
-	HandoffDraft        string                `json:"handoffDraft"`
-	DecisionQuestions   []string              `json:"decisionQuestions"`
+	Verdict             store.BoundaryVerdict  `json:"verdict"`
+	Reason              string                 `json:"reason"`
+	Summary             string                 `json:"summary"`
+	TargetWorkspaceRoot string                 `json:"targetWorkspaceRoot,omitempty"`
+	MatchedRepos        []store.BugMatchedRepo `json:"matchedRepos,omitempty"`
+	EvidenceRefs        []string               `json:"evidenceRefs"`
+	HandoffDraft        string                 `json:"handoffDraft"`
+	DecisionQuestions   []string               `json:"decisionQuestions"`
 }
 
 type VerificationRequest struct {
 	RepoRole        config.RepoRole `json:"repoRole"`
 	CandidateRepos  []CandidateRepo `json:"candidateRepos,omitempty"`
+	ReferenceRepos  []CandidateRepo `json:"referenceRepos,omitempty"`
 	OwnedPaths      []string        `json:"ownedPaths"`
 	APIClientPaths  []string        `json:"apiClientPaths"`
 	MeegleRoleHints []string        `json:"meegleRoleHints"`
@@ -58,7 +60,7 @@ func New(verifier Verifier) *Classifier {
 }
 
 func (c *Classifier) Classify(ctx context.Context, project config.BugProjectConfig, report Report) Result {
-	candidates := localCandidates(project)
+	candidates, references := rankCandidateRepos(report, project)
 	if len(candidates) == 0 {
 		return needsHuman("No frontend workspace is mapped to this report.", "Which frontend workspace owns the affected behavior?")
 	}
@@ -70,7 +72,8 @@ func (c *Classifier) Classify(ctx context.Context, project config.BugProjectConf
 	signals := ExtractSignals(report)
 	raw, err := c.verifier.Verify(ctx, cdRoot, VerificationRequest{
 		RepoRole: project.RepoRole, OwnedPaths: project.OwnedPaths, APIClientPaths: project.APIClientPaths,
-		CandidateRepos: candidates, MeegleRoleHints: project.MeegleRoleHints, Signals: signals, Report: report,
+		CandidateRepos: candidates, ReferenceRepos: references,
+		MeegleRoleHints: project.MeegleRoleHints, Signals: signals, Report: report,
 	})
 	if err != nil {
 		return inconclusive(signals, "Read-only code verification failed. "+err.Error())
@@ -82,11 +85,12 @@ func (c *Classifier) Classify(ctx context.Context, project config.BugProjectConf
 	if result.TargetWorkspaceRoot == "" && len(candidates) == 1 {
 		result.TargetWorkspaceRoot = candidates[0].WorkspaceRoot
 	}
+	selected, matches := result.resolveRepos(candidates, references)
+	result.MatchedRepos = matches
 	if result.TargetWorkspaceRoot == "" && result.Verdict == store.BoundaryNeedsHuman && len(result.EvidenceRefs) == 0 {
 		return result.Result
 	}
-	selected, ok := matchCandidate(candidates, result.TargetWorkspaceRoot)
-	if !ok {
+	if selected.WorkspaceRoot == "" {
 		return needsHuman("The finding did not identify a mapped frontend repository.", "Which candidate repository owns the affected behavior?")
 	}
 	result.TargetWorkspaceRoot = selected.WorkspaceRoot
@@ -152,6 +156,10 @@ func sourceLine(root *os.Root, ref string) (string, bool) {
 }
 
 func ownsPath(prefixes []string, name string) bool {
+	// sourceLine already verified the file inside the selected workspace.
+	if len(prefixes) == 0 {
+		return true
+	}
 	for _, prefix := range prefixes {
 		if filepath.IsLocal(prefix) {
 			path := filepath.ToSlash(filepath.Clean(prefix))

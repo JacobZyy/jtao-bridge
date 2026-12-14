@@ -112,6 +112,19 @@ func (result BugContext) Text() string {
 			fmt.Fprintln(&out, "storyWorkspaceRoot:", project.StoryWorkspaceRoot)
 		}
 	}
+	if len(result.Card.MatchedRepos) > 0 {
+		fmt.Fprintln(&out, "matchedRepos:")
+		for _, repo := range result.Card.MatchedRepos {
+			fmt.Fprintf(&out, "  - %s [%s] %s", repo.Name, repo.RepoRole, repo.WorkspaceRoot)
+			if repo.Branch != "" {
+				fmt.Fprintf(&out, " (%s)", repo.Branch)
+			}
+			if repo.Reason != "" {
+				fmt.Fprint(&out, " — ", repo.Reason)
+			}
+			out.WriteByte('\n')
+		}
+	}
 	for _, link := range result.Card.LinkedThreads {
 		scope := "environment=" + link.EnvironmentID
 		if link.ProjectID != "" {

@@ -209,6 +209,52 @@ func TestTriageRoutesBackendAndUncertaintyWithoutDispatch(t *testing.T) {
 	}
 }
 
+func TestTriagePersistsOnlyMappedReposAndReplacesStaleMatches(t *testing.T) {
+	result := boundary.Result{
+		Verdict: store.BoundaryOutOfScopeBackend, Reason: "Valid request", Summary: "Unexpected data",
+		EvidenceRefs: []string{"file:client.ts:1"}, HandoffDraft: "Inspect the returned data",
+	}
+	engine, cfg := engineFixture(t, true, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
+		return result
+	}), nil)
+	ui := boundary.CanonicalWorkspace(t.TempDir())
+	api := boundary.CanonicalWorkspace(t.TempDir())
+	cfg.Projects[0].BoundRepos = []config.BoundRepo{
+		{Name: "detail", WorkspaceRoot: ui, Branch: "feature/ui", RepoRole: config.RepoRoleFullstack},
+		{Name: "data", WorkspaceRoot: api, Branch: "stable", RepoRole: config.RepoRoleBackend},
+	}
+	result.TargetWorkspaceRoot = ui
+	result.MatchedRepos = []store.BugMatchedRepo{
+		{Name: "invented", WorkspaceRoot: api, Branch: "wrong", RepoRole: config.RepoRoleFrontend, Reason: "Response schema"},
+		{WorkspaceRoot: ui, Reason: "Sends the request"},
+		{WorkspaceRoot: t.TempDir(), Reason: "Unbound"},
+	}
+	card := addCard(t, engine, cfg, store.ColumnTriaging)
+	triage := func() store.BugCard {
+		t.Helper()
+		got, err := engine.Triage(t.Context(), TriageRequest{BugID: card.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored := onlyCard(t, engine)
+		if got.WorkspaceRoot != stored.WorkspaceRoot || !slices.Equal(got.MatchedRepos, stored.MatchedRepos) {
+			t.Fatalf("triage result differs from persisted card: %+v, %+v", got, stored)
+		}
+		return stored
+	}
+	want := []store.BugMatchedRepo{
+		{Name: "detail", WorkspaceRoot: ui, Branch: "feature/ui", RepoRole: config.RepoRoleFullstack, Reason: "Sends the request"},
+		{Name: "data", WorkspaceRoot: api, Branch: "stable", RepoRole: config.RepoRoleBackend, Reason: "Response schema"},
+	}
+	if got := triage(); got.ColumnStatus != store.ColumnOutOfScope || got.WorkspaceRoot != ui || !slices.Equal(got.MatchedRepos, want) {
+		t.Fatalf("stored handoff: %+v", got)
+	}
+	result = boundary.Result{Verdict: store.BoundaryNeedsHuman, DecisionQuestions: []string{"Which screen?"}}
+	if got := triage(); got.ColumnStatus != store.ColumnNeedsHuman || got.MatchedRepos == nil || len(got.MatchedRepos) != 0 {
+		t.Fatalf("stale matches survived re-triage: %+v", got)
+	}
+}
+
 func TestMeegleTriageDownloadsImagesAndPersistsMatchedRepo(t *testing.T) {
 	const description = `Open the panel
 ![before](https://img.test/before.jpg)
@@ -234,7 +280,7 @@ func TestMeegleTriageDownloadsImagesAndPersistsMatchedRepo(t *testing.T) {
 		return result
 	}), nil)
 	project := &cfg.Projects[0]
-	project.BoundRepos = []config.BoundRepo{{Name: "mobile", WorkspaceRoot: mobile}}
+	project.BoundRepos = []config.BoundRepo{{Name: "mobile", WorkspaceRoot: mobile, Branch: "preview"}}
 	engine.CacheDir = cache
 	var downloads []string
 	engine.Downloader = downloadFunc(func(key, id, url, dest string) error {
@@ -255,7 +301,9 @@ func TestMeegleTriageDownloadsImagesAndPersistsMatchedRepo(t *testing.T) {
 		t.Fatalf("initial sync = %+v, %v, reports = %d", summary, err, len(reports))
 	}
 	card := onlyCard(t, engine)
-	if card.WorkspaceRoot != mobile || card.Description != description || card.BoundaryVerdict != store.BoundaryFrontendLocal {
+	wantMatch := store.BugMatchedRepo{Name: "mobile", WorkspaceRoot: mobile, Branch: "preview", RepoRole: project.RepoRole, Reason: frontendFinding().Reason}
+	if card.WorkspaceRoot != mobile || card.Description != description || card.BoundaryVerdict != store.BoundaryFrontendLocal ||
+		!slices.Equal(card.MatchedRepos, []store.BugMatchedRepo{wantMatch}) {
 		t.Fatalf("stored card = %+v", card)
 	}
 	wantDownloads := []string{"https://img.test/before.jpg", "https://img.test/fail.png", "https://img.test/after.png?sig=secret", "https://img.test/detail.webp"}
@@ -286,6 +334,7 @@ func TestMeegleTriageDownloadsImagesAndPersistsMatchedRepo(t *testing.T) {
 	target = project.WorkspaceRoot
 	got, err = engine.Triage(t.Context(), TriageRequest{BugID: card.ID})
 	if err != nil || got.WorkspaceRoot != target || got.ColumnStatus != store.ColumnTriaging ||
+		len(got.MatchedRepos) != 1 || got.MatchedRepos[0].WorkspaceRoot != boundary.CanonicalWorkspace(target) ||
 		got.VerifyGuide != "" || got.ResolutionReasonDraft != "" {
 		t.Fatalf("verification state carried over to a different repo: %+v, %v", got, err)
 	}

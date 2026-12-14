@@ -145,6 +145,7 @@ func initialize(ctx context.Context, db *sql.DB) error {
 		{"bug_cards", "meegle_story_id", "TEXT NOT NULL DEFAULT ''"},
 		{"bug_cards", "meegle_story_name", "TEXT NOT NULL DEFAULT ''"},
 		{"bug_cards", "project_id", "TEXT NOT NULL DEFAULT ''"},
+		{"bug_cards", "matched_repos", "TEXT NOT NULL DEFAULT '[]'"},
 		{"bug_projects", "archived", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		var exists bool
@@ -213,14 +214,15 @@ func (s *Store) execExisting(ctx context.Context, statement string, args ...any)
 	return nil
 }
 
-type jsonStrings []string
+type jsonStrings = jsonArray[string]
+type jsonArray[T any] []T
 
-func (values jsonStrings) Value() (driver.Value, error) {
+func (values jsonArray[T]) Value() (driver.Value, error) {
 	data, err := json.Marshal(values)
 	return string(data), err
 }
 
-func (values *jsonStrings) Scan(src any) error {
+func (values *jsonArray[T]) Scan(src any) error {
 	text, ok := src.(string)
 	if !ok {
 		return fmt.Errorf("expected SQLite JSON text, got %T", src)

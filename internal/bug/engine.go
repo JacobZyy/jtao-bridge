@@ -193,6 +193,7 @@ func applyTriage(card store.BugCard, project config.BugProjectConfig, result bou
 	card.BoundaryReason = result.Reason
 	card.TriageSummary = result.Summary
 	card.EvidenceRefs = result.EvidenceRefs
+	card.MatchedRepos = result.ValidatedMatches(project)
 	card.HandoffDraft = result.HandoffDraft
 	card.DecisionQuestions = result.DecisionQuestions
 	card.VerifyGuide = ""

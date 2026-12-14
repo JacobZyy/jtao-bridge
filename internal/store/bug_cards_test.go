@@ -69,6 +69,75 @@ func TestMigrateBugAttribution(t *testing.T) {
 	assertEqual(t, fields["projectId"], "cart")
 }
 
+func TestBugCardMatchedReposMigrationAndPersistence(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "board.db")
+	s := openTestStore(t, path)
+	card := BugCard{ID: "existing", SourceType: SourceMeegle, MeegleProjectKey: "project", MeegleWorkItemID: "1", Title: "Existing"}
+	requireNoError(t, s.CreateBugCard(ctx, card))
+	_, err := s.db.ExecContext(ctx, "ALTER TABLE bug_cards DROP COLUMN matched_repos")
+	requireNoError(t, err)
+	requireNoError(t, s.Close())
+
+	s = openTestStore(t, path)
+	got, err := s.GetBugCard(ctx, card.ID)
+	requireNoError(t, err)
+	assertEqual(t, got.Title, card.Title)
+	assertEqual(t, got.MatchedRepos, []BugMatchedRepo{})
+	matches := []BugMatchedRepo{
+		{Name: "panel", WorkspaceRoot: "/ui", Branch: "release/next", RepoRole: "frontend", Reason: "Renders the selection"},
+		{Name: "items", WorkspaceRoot: "/service", Branch: "main", RepoRole: "backend", Reason: "Declares the response"},
+	}
+	got.WorkspaceRoot, got.MatchedRepos = matches[0].WorkspaceRoot, matches
+	requireNoError(t, s.UpdateMutableBugCard(ctx, got))
+	got.Title, got.MatchedRepos = "Updated", nil
+	created, updated, err := s.UpsertMeegleBugCard(ctx, got)
+	requireNoError(t, err)
+	assertEqual(t, created, false)
+	assertEqual(t, updated, true)
+	requireNoError(t, s.CreateBugCard(ctx, BugCard{ID: "new", SourceType: SourceManual, MatchedRepos: matches[:1]}))
+	requireNoError(t, s.Close())
+
+	s = openTestStore(t, path)
+	got, err = s.GetBugCardByMeegleWorkItem(ctx, card.MeegleProjectKey, card.MeegleWorkItemID)
+	requireNoError(t, err)
+	assertEqual(t, got.Title, "Updated")
+	assertEqual(t, got.WorkspaceRoot, matches[0].WorkspaceRoot)
+	assertEqual(t, got.MatchedRepos, matches)
+	board, err := s.ListBugBoard(ctx)
+	requireNoError(t, err)
+	assertEqual(t, len(board), 2)
+	assertEqual(t, board[0].MatchedRepos, matches)
+	assertEqual(t, board[1].MatchedRepos, matches[:1])
+
+	got.MatchedRepos = nil
+	requireNoError(t, s.UpdateBugCard(ctx, got))
+	var stored string
+	requireNoError(t, s.db.QueryRowContext(ctx, "SELECT matched_repos FROM bug_cards WHERE id = ?", card.ID).Scan(&stored))
+	assertEqual(t, stored, "[]")
+}
+
+func TestBugCardMatchedReposJSON(t *testing.T) {
+	for _, card := range []any{BugCard{}, NewBugCardWithLinks(BugCard{}, nil, nil)} {
+		data, err := json.Marshal(card)
+		requireNoError(t, err)
+		var fields map[string]json.RawMessage
+		requireNoError(t, json.Unmarshal(data, &fields))
+		assertEqual(t, string(fields["matchedRepos"]), "[]")
+	}
+	repo := BugMatchedRepo{Name: "form", WorkspaceRoot: "/form", Branch: "topic", RepoRole: "fullstack", Reason: "Handles input"}
+	card := NewBugCardWithLinks(BugCard{ID: "example", MatchedRepos: []BugMatchedRepo{repo}},
+		[]BugWorkItemLink{{WorkItemID: "work"}}, []BugThreadLink{{ThreadID: "thread"}})
+	data, err := json.Marshal(card)
+	requireNoError(t, err)
+	var fields map[string]json.RawMessage
+	requireNoError(t, json.Unmarshal(data, &fields))
+	assertEqual(t, string(fields["matchedRepos"]), `[{"name":"form","workspaceRoot":"/form","branch":"topic","repoRole":"fullstack","reason":"Handles input"}]`)
+	var decoded BugCardWithLinks
+	requireNoError(t, json.Unmarshal(data, &decoded))
+	assertEqual(t, decoded, card)
+}
+
 func TestUpstreamReassignment(t *testing.T) {
 	s := openTestStore(t, filepath.Join(t.TempDir(), "bugs.db"))
 	ctx := t.Context()

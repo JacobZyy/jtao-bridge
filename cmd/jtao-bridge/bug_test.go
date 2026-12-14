@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -32,6 +33,10 @@ func TestBugShowFlags(t *testing.T) {
 	}
 	defer db.Close()
 	card := store.BugCard{ID: "bug_cli", SourceType: store.SourceMeegle, MeegleProjectKey: "web", MeegleWorkItemID: "42"}
+	card.MatchedRepos = []store.BugMatchedRepo{
+		{Name: "panel", RepoRole: "frontend", WorkspaceRoot: "/ui", Branch: "preview", Reason: "Renders the list"},
+		{Name: "data", RepoRole: "backend", WorkspaceRoot: "/service", Reason: "Defines the response"},
+	}
 	if err := db.CreateBugCard(t.Context(), card); err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +61,7 @@ func TestBugShowFlags(t *testing.T) {
 			if err := json.Unmarshal(out.Bytes(), &got); err != nil {
 				t.Fatal(err)
 			}
-			if got.Card.ID != card.ID || (got.Live != nil) != tc.wantComments || got.Project == nil ||
+			if got.Card.ID != card.ID || !slices.Equal(got.Card.MatchedRepos, card.MatchedRepos) || (got.Live != nil) != tc.wantComments || got.Project == nil ||
 				got.Project.StoryWorkspaceRoot != wantRoot || !strings.Contains(out.String(), `"storyWorkspaceRoot"`) {
 				t.Fatalf("unexpected output: %s", out.String())
 			}
@@ -74,8 +79,11 @@ func TestBugShowFlags(t *testing.T) {
 		if err := cmd.ExecuteContext(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(out.String(), "storyWorkspaceRoot: "+wantRoot) || !strings.Contains(out.String(), card.ID) {
-			t.Fatalf("unexpected text output: %s", out.String())
+		for _, want := range []string{"storyWorkspaceRoot: " + wantRoot, card.ID, "matchedRepos:",
+			"panel [frontend] /ui (preview) — Renders the list", "data [backend] /service — Defines the response"} {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("text output missing %q: %s", want, out.String())
+			}
 		}
 	})
 }
@@ -137,7 +145,7 @@ func TestBugLinkWorkItem(t *testing.T) {
 		t.Fatalf("bug show = %s, %v", out, err)
 	}
 	out, err = run("show", "bug", "--text")
-	if err != nil || !strings.Contains(out, "Thread: t1 [environment=local, project=web] Investigate") ||
+	if err != nil || strings.Contains(out, "matchedRepos") || !strings.Contains(out, "Thread: t1 [environment=local, project=web] Investigate") ||
 		!strings.Contains(out, "Work item: wi1 Fix layout") || !strings.Contains(out, "Work item: wi2") {
 		t.Fatalf("bug show --text = %q, %v", out, err)
 	}

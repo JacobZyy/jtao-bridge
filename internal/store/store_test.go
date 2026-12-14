@@ -198,6 +198,7 @@ func TestBugCardCRUD(t *testing.T) {
 		ExternalSyncStatus:    SyncInProgress,
 		ExternalSyncError:     "Previous request timed out",
 		WorkspaceRoot:         t.TempDir(),
+		MatchedRepos:          []BugMatchedRepo{},
 		CreatedAt:             time.Unix(1_700_000_000, 987_654_321).UTC(),
 		UpdatedAt:             time.Unix(1_700_000_002, 0).UTC(),
 	}

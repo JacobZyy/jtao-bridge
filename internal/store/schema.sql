@@ -59,6 +59,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS bug_cards_meegle_work_item
     ON bug_cards (meegle_project_key, meegle_work_item_id)
     WHERE meegle_project_key <> '' AND meegle_work_item_id <> '';
 
+CREATE TABLE IF NOT EXISTS meegle_resolve_field_cache (
+    meegle_project_key TEXT NOT NULL,
+    target_state_key TEXT NOT NULL,
+    fields_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (meegle_project_key, target_state_key)
+);
+
 CREATE TABLE IF NOT EXISTS bug_workitem_links (
     bug_id TEXT NOT NULL REFERENCES bug_cards (id) ON DELETE CASCADE,
     workspace_path TEXT NOT NULL CHECK (workspace_path <> ''),

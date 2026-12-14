@@ -30,7 +30,7 @@ T3 Code's `JtaoBridgeRuntime` parses this line (matching the `jtao ui` pattern) 
 - **SDK credentials** (`0600`) are stored in `~/.jtao-bridge/credentials.json` (overridable via `JTAO_BRIDGE_CREDENTIALS`). A complete `LARK_APP_ID` and `LARK_APP_SECRET` environment pair takes precedence for the SDK adapter and health reporting.
 - **Database**: `~/.jtao-bridge/bridge.db` (overridable via `JTAO_BRIDGE_DB`)
   - Pure-Go `modernc.org/sqlite` in WAL mode (`SetMaxOpenConns(1)`).
-  - Tables: `bot_events`, `bug_projects`, `bug_cards`, `bug_workitem_links`, `audit_logs`.
+  - The database contains `bot_events`, `bug_projects`, `bug_cards`, `bug_workitem_links`, `meegle_resolve_field_cache` and `audit_logs`.
 
 ## 3. HTTP + SSE API Contract
 
@@ -70,7 +70,9 @@ All endpoints live under `/api/...` on `jtao-bridge` (proxied by T3 Code under `
 
 ### `GET /api/bugs/overview`
 
-Returns `BugOverviewSnapshot`:
+The `BugOverviewSnapshot` includes an optional `resolveFieldsByProject` map. Each key is a `meegleProjectKey` and each value is the cached array of field specs for `RESOLVED`. An empty array means the last lookup found no unfinished fields. A missing key means there is no usable cache entry.
+
+Overview and SSE snapshots read SQLite without running Meegle. They reuse the last authentication result from `GET /api/health`. Before the first health check, `health.meegle.authenticated` defaults to `false`.
 
 ```json
 {
@@ -194,7 +196,9 @@ The bridge caches images up to 10 MiB each under `bug-images/<sanitizedBugID>/im
 
 ### `GET /api/bugs/resolve-fields?bugId=<id>`
 
-Returns `{ "ok": true, "bugId": string, "targetStateKey": "RESOLVED", "targetStateName": "已解决", "fields": BugResolveFieldSpec[] }`. Each unfinished field includes `fieldKey`, `fieldName`, `fieldType`, `required`, `currentValue` and `options`. Each option has an `id`, a `label` and nested `children`. Cards without a linked issue return `fields: []`. An upstream lookup failure returns HTTP 502 with an `error` message.
+Returns `{ "ok": true, "bugId": string, "targetStateKey": "RESOLVED", "targetStateName": "已解决", "fields": BugResolveFieldSpec[], "cached"?: true }`. Each unfinished field includes `fieldKey`, `fieldName`, `fieldType`, `required`, `currentValue` and `options`. Each option has an `id`, a `label` and nested `children`. Cards without a linked issue return `fields: []`.
+
+Linked issues share a SQLite cache by Meegle project and target state. A hit returns `"cached": true` with empty `currentValue` strings and runs no Meegle commands. On a miss, the bridge fetches the issue's unfinished fields, returns live values and saves only the schema. Append `&refresh=1` or `&refresh=true` to force a fresh lookup. An upstream failure returns HTTP 502 and preserves the previous cache entry. A state transition that reports `ErrFieldRequired` invalidates that entry so the next lookup fetches fresh fields.
 
 ### `POST /api/bugs/resolve`
 

@@ -2,9 +2,12 @@ package mcp
 
 import (
 	"context"
+	"reflect"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/JacobZyy/jtao-bridge/internal/channel/meegle"
 	"github.com/JacobZyy/jtao-bridge/internal/config"
 	"github.com/JacobZyy/jtao-bridge/internal/server"
 	"github.com/JacobZyy/jtao-bridge/internal/store"
@@ -36,6 +39,7 @@ func newServer(bridge *server.Bridge) *sdk.Server {
 	})
 	addTool(s, &sdk.Tool{
 		Name: "bug_sync", Description: "Import bugs from enabled Meegle projects into the local board. Pass projectId to sync one project.",
+		OutputSchema: mustSyncOutputSchema(),
 	}, bridge.Sync)
 	addTool(s, &sdk.Tool{
 		Name: "bug_triage", Description: "Re-run boundary classification for a bug card, optionally adding context.",
@@ -56,6 +60,26 @@ func newServer(bridge *server.Bridge) *sdk.Server {
 		return projectList{Projects: bridge.ListProjects()}, nil
 	})
 	return s
+}
+
+// The SDK cannot infer recursive Go types. Use a JSON Schema reference for
+// option trees so bug_sync still advertises and validates the full snapshot.
+func mustSyncOutputSchema() *jsonschema.Schema {
+	opts := &jsonschema.ForOptions{TypeSchemas: map[reflect.Type]*jsonschema.Schema{
+		reflect.TypeFor[[]meegle.FieldOption](): {
+			Types: []string{"null", "array"}, Items: &jsonschema.Schema{Ref: "#/$defs/fieldOption"},
+		},
+	}}
+	option, err := jsonschema.For[meegle.FieldOption](opts)
+	if err != nil {
+		panic(err)
+	}
+	output, err := jsonschema.For[server.SyncResult](opts)
+	if err != nil {
+		panic(err)
+	}
+	output.Defs = map[string]*jsonschema.Schema{"fieldOption": option}
+	return output
 }
 
 func addTool[In, Out any](s *sdk.Server, tool *sdk.Tool, call func(context.Context, In) (Out, error)) {

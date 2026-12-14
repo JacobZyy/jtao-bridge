@@ -64,8 +64,12 @@ func TestResolveFieldsReturnsUnfinishedFieldsForFailedSync(t *testing.T) {
 		ID: "bug", MeegleProjectKey: "frontend", MeegleWorkItemID: "42",
 		ColumnStatus: store.ColumnResolved, ExternalSyncStatus: store.SyncFailed,
 	})
+	addCard(t, b, store.BugCard{ID: "other", MeegleProjectKey: "frontend", MeegleWorkItemID: "43"})
+	var calls []string
 	b.meegle = meegle.New("", testRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
-		switch strings.Join(args[:2], " ") {
+		command := strings.Join(args[:2], " ")
+		calls = append(calls, command)
+		switch command {
 		case "workflow list-state-required":
 			flags := strings.Join(args[2:], " ")
 			for _, want := range []string{"--project-key frontend", "--work-item-id 42", "--state-key RESOLVED", "--mode unfinished"} {
@@ -90,6 +94,92 @@ func TestResolveFieldsReturnsUnfinishedFieldsForFailedSync(t *testing.T) {
 		"ok":true,"bugId":"bug","targetStateKey":"RESOLVED","targetStateName":"已解决",
 		"fields":[{"fieldKey":"category","fieldName":"Category","fieldType":"tree-select","currentValue":"layout",
 			"required":true,"options":[{"id":"ui","label":"UI","children":[{"id":"layout","label":"Layout","children":[]}]}]}]
+	}`)
+	if !slices.Equal(calls, []string{"workflow list-state-required", "workitem meta-fields"}) {
+		t.Fatalf("discovery calls = %v", calls)
+	}
+	data, err := b.db.GetResolveFieldsCache(t.Context(), "frontend", "RESOLVED")
+	if err != nil || strings.Contains(string(data), "currentValue") {
+		t.Fatalf("stored schema = %s, err = %v", data, err)
+	}
+
+	calls = nil
+	for _, id := range []string{"bug", "other"} {
+		w := request(t, b, "GET", "/api/bugs/resolve-fields?bugId="+id, "", http.StatusOK)
+		assertWireJSON(t, w.Body.Bytes(), `{
+			"ok":true,"cached":true,"bugId":"`+id+`","targetStateKey":"RESOLVED","targetStateName":"已解决",
+			"fields":[{"fieldKey":"category","fieldName":"Category","fieldType":"tree-select","currentValue":"",
+				"required":true,"options":[{"id":"ui","label":"UI","children":[{"id":"layout","label":"Layout","children":[]}]}]}]
+		}`)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("cache hits ran Meegle commands %v", calls)
+	}
+}
+
+func TestResolveFieldsRefreshReplacesCacheOnlyOnSuccess(t *testing.T) {
+	b := bridgeFixture(t)
+	addCard(t, b, store.BugCard{ID: "bug", MeegleProjectKey: "frontend", MeegleWorkItemID: "42"})
+	const path = "/api/bugs/resolve-fields?bugId=bug"
+	calls := 0
+	b.meegle = meegle.New("", testRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		calls++
+		switch strings.Join(args[:2], " ") {
+		case "workflow list-state-required":
+			switch calls {
+			case 1:
+				return []byte(`{"data":{"form_items":[]}}`), nil, nil
+			case 2:
+				return []byte(`{"data":{"form_items":[{"key":"notes","current_value":"draft"}]}}`), nil, nil
+			default:
+				return nil, nil, errors.New("offline")
+			}
+		case "workitem meta-fields":
+			return []byte(`{"data":{"list":[{"field_key":"notes","field_name":"Notes","field_type":"text"}]}}`), nil, nil
+		default:
+			t.Fatalf("unexpected command %v", args)
+			return nil, nil, nil
+		}
+	}))
+	get := func(query string) BugResolveFieldsResponse {
+		return responseAs[BugResolveFieldsResponse](t, request(t, b, "GET", path+query, "", http.StatusOK))
+	}
+	if got := get(""); got.Cached || got.Fields == nil || len(got.Fields) != 0 || calls != 1 {
+		t.Fatalf("initial discovery = %+v, calls = %d", got, calls)
+	}
+	if got := get("&refresh=0"); !got.Cached || got.Fields == nil || len(got.Fields) != 0 || calls != 1 {
+		t.Fatalf("empty schema hit = %+v, calls = %d", got, calls)
+	}
+	if got := get("&refresh=1"); got.Cached || len(got.Fields) != 1 || got.Fields[0].CurrentValue != "draft" || calls != 3 {
+		t.Fatalf("refreshed schema = %+v, calls = %d", got, calls)
+	}
+	request(t, b, "GET", path+"&refresh=true", "", http.StatusBadGateway)
+	if got := get(""); !got.Cached || len(got.Fields) != 1 || got.Fields[0].FieldKey != "notes" || got.Fields[0].CurrentValue != "" || calls != 4 {
+		t.Fatalf("cache after failed refresh = %+v, calls = %d", got, calls)
+	}
+}
+
+func TestOverviewReadsResolveFieldsByProjectWithoutMeegle(t *testing.T) {
+	b := bridgeFixture(t)
+	b.meegle = meegle.New("", testRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		t.Fatalf("overview ran Meegle command %v", args)
+		return nil, nil, nil
+	}))
+	for _, entry := range []struct{ project, state, data string }{
+		{"frontend", "RESOLVED", `[{"fieldKey":"notes","fieldName":"Notes","fieldType":"text","required":true,"options":[]}]`},
+		{"backend", "RESOLVED", "[]"},
+		{"other", "CLOSED", "[]"},
+		{"broken", "RESOLVED", "invalid"},
+	} {
+		if err := b.db.UpsertResolveFieldsCache(t.Context(), entry.project, entry.state, []byte(entry.data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := request(t, b, "GET", "/api/bugs/overview", "", http.StatusOK)
+	raw := responseAs[map[string]json.RawMessage](t, w)
+	assertWireJSON(t, raw["resolveFieldsByProject"], `{
+		"frontend":[{"fieldKey":"notes","fieldName":"Notes","fieldType":"text","required":true,"currentValue":"","options":[]}],
+		"backend":[]
 	}`)
 }
 

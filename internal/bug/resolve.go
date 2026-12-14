@@ -228,6 +228,9 @@ func (r *Resolver) writeMeegleResolution(ctx context.Context, approval *gateway.
 		err = r.meegle.Transition(ctx, approval, meegle.NodeTransitionRequest{WorkItemRef: plan.item, NodeID: plan.nodeID, Action: "confirm"})
 	case plan.transitionID != "":
 		err = r.meegle.TransitionState(ctx, approval, plan.item, plan.transitionID)
+		if err != nil && strings.Contains(err.Error(), "ErrFieldRequired") {
+			_ = r.engine.db.DeleteResolveFieldsCache(ctx, plan.item.ProjectKey, ResolvedStateKey)
+		}
 	default:
 		return nil // Already RESOLVED.
 	}

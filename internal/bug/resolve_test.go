@@ -2,6 +2,7 @@ package bug
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
@@ -385,6 +386,51 @@ func TestResolveRecordsExternalFailureAndRequiresFreshApprovalToRetry(t *testing
 			}
 			if _, err := approvedResolve(t, resolver, req); !errors.Is(err, ErrInvalidTransition) || !slices.Equal(calls, want) {
 				t.Fatalf("repeated successful resolution = %v, calls %v", err, calls)
+			}
+		})
+	}
+}
+
+func TestResolveInvalidatesCacheOnlyForRequiredStateFields(t *testing.T) {
+	for _, tc := range []struct {
+		name, transitionID, failure string
+		invalidate                  bool
+	}{
+		{"missing state field", "42", "ErrFieldRequired", true},
+		{"unrelated error", "42", "offline", false},
+		{"node field", "node:verify", "ErrFieldRequired", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			engine, cfg := engineFixture(t, false, nil, nil)
+			cfg.Projects[0].MeegleResolveFieldKey = ""
+			card := addCard(t, engine, cfg, store.ColumnPendingVerify)
+			card.MeegleWorkItemID = "5"
+			if err := engine.db.UpdateBugCard(ctx, card); err != nil {
+				t.Fatal(err)
+			}
+			if err := engine.db.UpsertResolveFieldsCache(ctx, card.MeegleProjectKey, ResolvedStateKey, []byte("[]")); err != nil {
+				t.Fatal(err)
+			}
+			client := meegle.New("", commandFunc(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+				if args[1] != "transition-state" && args[1] != "transition" {
+					t.Fatalf("unexpected Meegle command %v", args)
+				}
+				return []byte(`{"error":{"code":"` + tc.failure + `"}}`), nil, nil
+			}))
+			got, err := approvedResolve(t, NewResolver(engine, client, nil), ResolveRequest{
+				BugID: card.ID, TransitionID: tc.transitionID, ResolutionReason: "Verified",
+			})
+			if !errors.Is(err, ErrResolutionSyncFailed) || got.ExternalSyncStatus != store.SyncFailed || !strings.Contains(got.ExternalSyncError, tc.failure) {
+				t.Fatalf("failed transition = %+v, err = %v", got, err)
+			}
+			data, err := engine.db.GetResolveFieldsCache(ctx, card.MeegleProjectKey, ResolvedStateKey)
+			if tc.invalidate {
+				if !errors.Is(err, sql.ErrNoRows) {
+					t.Fatalf("stale schema = %s, err = %v", data, err)
+				}
+			} else if err != nil || string(data) != "[]" {
+				t.Fatalf("expected original schema, got %s, err = %v", data, err)
 			}
 		})
 	}

@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -24,6 +26,7 @@ type BugDetailResponse struct {
 
 type BugResolveFieldsResponse struct {
 	OK              bool                      `json:"ok"`
+	Cached          bool                      `json:"cached,omitempty"`
 	BugID           string                    `json:"bugId"`
 	TargetStateKey  string                    `json:"targetStateKey"`
 	TargetStateName string                    `json:"targetStateName"`
@@ -146,13 +149,70 @@ func (b *Bridge) resolveFields(w http.ResponseWriter, r *http.Request) {
 		OK: true, BugID: card.ID, TargetStateKey: bug.ResolvedStateKey, TargetStateName: bug.ResolvedStateName,
 		Fields: []meegle.ResolveFieldSpec{},
 	}
-	if card.MeegleProjectKey != "" && card.MeegleWorkItemID != "" {
-		fields, err := b.meegle.ListUnfinishedResolveFields(r.Context(), card.MeegleProjectKey, card.MeegleWorkItemID, result.TargetStateKey)
-		if err != nil {
-			writeError(w, http.StatusBadGateway, err)
+	if card.MeegleProjectKey == "" || card.MeegleWorkItemID == "" {
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
+	ctx := r.Context()
+	refresh := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
+	if !refresh {
+		data, err := b.db.GetResolveFieldsCache(ctx, card.MeegleProjectKey, result.TargetStateKey)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			writeResult(w, nil, err)
 			return
 		}
-		result.Fields = fields
+		if fields := decodeResolveFieldsCache(data); fields != nil {
+			result.Cached = true
+			result.Fields = fields
+			writeJSON(w, http.StatusOK, result)
+			return
+		}
 	}
+	fields, err := b.meegle.ListUnfinishedResolveFields(ctx, card.MeegleProjectKey, card.MeegleWorkItemID, result.TargetStateKey)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	data, err := marshalResolveFieldSchema(fields)
+	if err == nil {
+		err = b.db.UpsertResolveFieldsCache(ctx, card.MeegleProjectKey, result.TargetStateKey, data)
+	}
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	b.notify()
+	result.Fields = fields
 	writeJSON(w, http.StatusOK, result)
+}
+
+// Only persist project metadata. The live response keeps the work item's current values.
+func marshalResolveFieldSchema(fields []meegle.ResolveFieldSpec) ([]byte, error) {
+	type schemaField struct {
+		FieldKey  string               `json:"fieldKey"`
+		FieldName string               `json:"fieldName"`
+		FieldType string               `json:"fieldType"`
+		Required  bool                 `json:"required"`
+		Options   []meegle.FieldOption `json:"options"`
+	}
+	schema := make([]schemaField, len(fields))
+	for i, field := range fields {
+		schema[i] = schemaField{
+			FieldKey: field.FieldKey, FieldName: field.FieldName, FieldType: field.FieldType,
+			Required: field.Required, Options: field.Options,
+		}
+	}
+	return json.Marshal(schema)
+}
+
+// A missing or malformed entry can be fetched again. An empty array is valid.
+func decodeResolveFieldsCache(data []byte) []meegle.ResolveFieldSpec {
+	var fields []meegle.ResolveFieldSpec
+	if len(data) == 0 || json.Unmarshal(data, &fields) != nil {
+		return nil
+	}
+	for i := range fields {
+		fields[i].CurrentValue = ""
+	}
+	return fields
 }

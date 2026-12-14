@@ -18,6 +18,8 @@ import (
 func TestMain(m *testing.M) {
 	if filepath.Base(os.Args[0]) == "meegle" {
 		switch os.Args[1] {
+		case "project":
+			fmt.Print(`{"data":{"projects":[]}}`)
 		case "workitem":
 			fmt.Print(`{"data":{"name":"Live"}}`)
 		case "comment":
@@ -30,7 +32,8 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func TestBugGet(t *testing.T) {
+func testSession(t *testing.T) (*store.Store, *sdk.ClientSession) {
+	t.Helper()
 	ctx := t.Context()
 	dir := t.TempDir()
 	t.Setenv("JTAO_BRIDGE_CONFIG", filepath.Join(dir, "config.json"))
@@ -47,28 +50,62 @@ func TestBugGet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	card := store.BugCard{ID: "bug_mcp", SourceType: store.SourceMeegle, MeegleProjectKey: "web", MeegleWorkItemID: "42"}
-	if err := db.CreateBugCard(ctx, card); err != nil {
-		t.Fatal(err)
-	}
+	t.Cleanup(func() { db.Close() })
 	bridge, err := server.Open(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer bridge.Close()
+	t.Cleanup(func() { bridge.Close() })
 	ct, st := sdk.NewInMemoryTransports()
 	ss, err := newServer(bridge).Connect(ctx, st, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ss.Close()
+	t.Cleanup(func() { ss.Close() })
 	client := sdk.NewClient(&sdk.Implementation{Name: "test", Version: "1"}, nil)
 	session, err := client.Connect(ctx, ct, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	t.Cleanup(func() { session.Close() })
+	return db, session
+}
+
+func TestBugSyncReturnsNestedResolveFields(t *testing.T) {
+	ctx := t.Context()
+	db, session := testSession(t)
+	const fields = `[{"fieldKey":"category","options":[{"id":"ui","label":"UI","children":[{"id":"layout","label":"Layout","children":[]}]}]}]`
+	if err := db.UpsertResolveFieldsCache(ctx, "web", "RESOLVED", []byte(fields)); err != nil {
+		t.Fatal(err)
+	}
+	result, err := session.CallTool(ctx, &sdk.CallToolParams{Name: "bug_sync", Arguments: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.IsError || result.StructuredContent == nil {
+		t.Fatalf("bug_sync = %+v", result)
+	}
+	data, err := json.Marshal(result.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got server.SyncResult
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	specs := got.Snapshot.ResolveFieldsByProject["web"]
+	if len(specs) != 1 || len(specs[0].Options) != 1 || len(specs[0].Options[0].Children) != 1 || specs[0].Options[0].Children[0].ID != "layout" {
+		t.Fatalf("bug_sync snapshot = %s", data)
+	}
+}
+
+func TestBugGet(t *testing.T) {
+	ctx := t.Context()
+	db, session := testSession(t)
+	card := store.BugCard{ID: "bug_mcp", SourceType: store.SourceMeegle, MeegleProjectKey: "web", MeegleWorkItemID: "42"}
+	if err := db.CreateBugCard(ctx, card); err != nil {
+		t.Fatal(err)
+	}
 	tools, err := session.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatal(err)

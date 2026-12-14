@@ -232,6 +232,40 @@ func TestBugCardCRUD(t *testing.T) {
 	requireNoRows(t, s.DeleteBugCard(ctx, want.ID))
 }
 
+func TestResolveFieldsCachePersistsByProjectAndState(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "bridge.db")
+	s := openTestStore(t, path)
+	_, err := s.GetResolveFieldsCache(ctx, "web", "RESOLVED")
+	requireNoRows(t, err)
+
+	notes := []byte(`[{"fieldKey":"notes"}]`)
+	category := []byte(`[{"fieldKey":"category"}]`)
+	requireNoError(t, s.UpsertResolveFieldsCache(ctx, "web", "RESOLVED", notes))
+	requireNoError(t, s.UpsertResolveFieldsCache(ctx, "web", "CLOSED", notes))
+	requireNoError(t, s.UpsertResolveFieldsCache(ctx, "api", "RESOLVED", []byte("[]")))
+	requireNoError(t, s.UpsertResolveFieldsCache(ctx, "web", "RESOLVED", category))
+	requireNoError(t, s.Close())
+
+	s = openTestStore(t, path)
+	got, err := s.GetResolveFieldsCache(ctx, "web", "RESOLVED")
+	requireNoError(t, err)
+	assertEqual(t, got, category)
+	byProject, err := s.ListResolveFieldsCache(ctx, "RESOLVED")
+	requireNoError(t, err)
+	assertEqual(t, byProject, map[string][]byte{"web": category, "api": []byte("[]")})
+
+	requireNoError(t, s.DeleteResolveFieldsCache(ctx, "web", "RESOLVED"))
+	_, err = s.GetResolveFieldsCache(ctx, "web", "RESOLVED")
+	requireNoRows(t, err)
+	got, err = s.GetResolveFieldsCache(ctx, "web", "CLOSED")
+	requireNoError(t, err)
+	assertEqual(t, got, notes)
+	got, err = s.GetResolveFieldsCache(ctx, "api", "RESOLVED")
+	requireNoError(t, err)
+	assertEqual(t, got, []byte("[]"))
+}
+
 func TestBugWorkItemLinkCRUD(t *testing.T) {
 	s := openTestStore(t, filepath.Join(t.TempDir(), "bridge.db"))
 	ctx := t.Context()

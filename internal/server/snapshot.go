@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/JacobZyy/jtao-bridge/internal/bug"
+	"github.com/JacobZyy/jtao-bridge/internal/channel/meegle"
 	"github.com/JacobZyy/jtao-bridge/internal/config"
 	"github.com/JacobZyy/jtao-bridge/internal/store"
 )
@@ -45,6 +46,12 @@ type JtaoHealth struct {
 }
 
 func (b *Bridge) Health(ctx context.Context) Health {
+	b.refreshMeegleAuth(ctx)
+	return b.healthSnapshot(ctx)
+}
+
+// Overview and event snapshots use the last auth probe without running the CLI.
+func (b *Bridge) healthSnapshot(ctx context.Context) Health {
 	b.configMu.Lock()
 	b.mu.Lock()
 	lark := b.lark
@@ -54,7 +61,9 @@ func (b *Bridge) Health(ctx context.Context) Health {
 		lark.HasCredentials = true
 	}
 	b.configMu.Unlock()
-	meegle := b.meegleHealth(ctx)
+	b.authMu.Lock()
+	meegle := b.auth
+	b.authMu.Unlock()
 	lastSync, err := b.db.LatestAuditLog(ctx, bug.SyncAuditAction)
 	if err == nil {
 		meegle.LastSyncAt = lastSync.CreatedAt.Format(time.RFC3339Nano)
@@ -77,24 +86,23 @@ func (b *Bridge) Health(ctx context.Context) Health {
 	}
 }
 
-func (b *Bridge) meegleHealth(ctx context.Context) MeegleHealth {
+func (b *Bridge) refreshMeegleAuth(ctx context.Context) {
 	b.authMu.Lock()
 	defer b.authMu.Unlock()
 	if time.Since(b.authChecked) < 15*time.Second || ctx.Err() != nil {
-		return b.auth
+		return
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	status, err := b.meegle.AuthStatus(probeCtx)
 	if ctx.Err() != nil {
-		return b.auth
+		return
 	}
 	b.auth = MeegleHealth{Authenticated: status.Authenticated}
 	if err != nil {
 		b.auth.Error = err.Error()
 	}
 	b.authChecked = time.Now()
-	return b.auth
 }
 
 type BugCounts struct {
@@ -108,11 +116,12 @@ type BugCounts struct {
 }
 
 type BugOverviewSnapshot struct {
-	GeneratedAt time.Time                 `json:"generatedAt"`
-	Health      Health                    `json:"health"`
-	Counts      BugCounts                 `json:"counts"`
-	Projects    []config.BugProjectConfig `json:"projects"`
-	Cards       []store.BugCardWithLinks  `json:"cards"`
+	GeneratedAt            time.Time                            `json:"generatedAt"`
+	Health                 Health                               `json:"health"`
+	Counts                 BugCounts                            `json:"counts"`
+	Projects               []config.BugProjectConfig            `json:"projects"`
+	Cards                  []store.BugCardWithLinks             `json:"cards"`
+	ResolveFieldsByProject map[string][]meegle.ResolveFieldSpec `json:"resolveFieldsByProject,omitempty"`
 }
 
 func (b *Bridge) ListBugs(ctx context.Context) ([]store.BugCardWithLinks, error) {
@@ -127,6 +136,16 @@ func (b *Bridge) Overview(ctx context.Context) (BugOverviewSnapshot, error) {
 	cards, err := b.ListBugs(ctx)
 	if err != nil {
 		return BugOverviewSnapshot{}, err
+	}
+	cached, err := b.db.ListResolveFieldsCache(ctx, bug.ResolvedStateKey)
+	if err != nil {
+		return BugOverviewSnapshot{}, err
+	}
+	byProject := make(map[string][]meegle.ResolveFieldSpec, len(cached))
+	for projectKey, data := range cached {
+		if fields := decodeResolveFieldsCache(data); fields != nil {
+			byProject[projectKey] = fields
+		}
 	}
 	counts := BugCounts{Total: len(cards)}
 	for _, card := range cards {
@@ -146,7 +165,8 @@ func (b *Bridge) Overview(ctx context.Context) (BugOverviewSnapshot, error) {
 		}
 	}
 	return BugOverviewSnapshot{
-		GeneratedAt: time.Now().UTC(), Health: b.Health(ctx), Counts: counts, Projects: b.ListProjects(), Cards: cards,
+		GeneratedAt: time.Now().UTC(), Health: b.healthSnapshot(ctx), Counts: counts, Projects: b.ListProjects(), Cards: cards,
+		ResolveFieldsByProject: byProject,
 	}, nil
 }
 

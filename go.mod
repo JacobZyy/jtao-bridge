@@ -3,6 +3,7 @@ module github.com/JacobZyy/jtao-bridge
 go 1.24.0
 
 require (
+	github.com/google/jsonschema-go v0.4.2
 	github.com/larksuite/oapi-sdk-go/v3 v3.13.0
 	github.com/mattn/go-isatty v0.0.20
 	github.com/modelcontextprotocol/go-sdk v1.3.1
@@ -13,7 +14,6 @@ require (
 require (
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/gogo/protobuf v1.3.2 // indirect
-	github.com/google/jsonschema-go v0.4.2 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/gorilla/websocket v1.5.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect

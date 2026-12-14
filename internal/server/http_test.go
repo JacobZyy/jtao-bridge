@@ -134,6 +134,9 @@ func TestHealthAndOverviewWireShape(t *testing.T) {
 	}
 	w := request(t, b, "GET", "/api/bugs/overview", "", http.StatusOK)
 	empty := responseAs[BugOverviewSnapshot](t, w)
+	if !empty.Health.Meegle.Authenticated || empty.ResolveFieldsByProject != nil {
+		t.Fatalf("expected last auth result and no field cache: %s", w.Body)
+	}
 	if empty.Counts != (BugCounts{}) || empty.Cards == nil || empty.GeneratedAt.IsZero() || len(empty.Projects) != 1 {
 		t.Fatalf("empty overview = %+v", empty)
 	}

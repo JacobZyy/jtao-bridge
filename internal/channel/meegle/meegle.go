@@ -78,8 +78,8 @@ type NodeTransitionRequest struct {
 }
 
 type FieldUpdate struct {
-	FieldKey   string `json:"field_key"`
-	FieldValue string `json:"field_value"`
+	FieldKey   string `json:"fieldKey"`
+	FieldValue string `json:"fieldValue"`
 }
 
 // Read methods return the CLI's data JSON. The schema of custom fields and MQL
@@ -252,10 +252,19 @@ func (c *Client) Update(ctx context.Context, approval *gateway.HumanApprovalToke
 	if err := approval.AuthorizeMeegleUpdate(item.ProjectKey, item.WorkItemID); err != nil {
 		return err
 	}
+	// The CLI expects snake_case even though the resolution API uses camelCase.
+	type cliFieldUpdate struct {
+		FieldKey   string `json:"field_key"`
+		FieldValue string `json:"field_value"`
+	}
+	updates := make([]cliFieldUpdate, len(fields))
+	for i, field := range fields {
+		updates[i] = cliFieldUpdate(field)
+	}
 	_, err := c.call(ctx, "workitem", "update", struct {
 		WorkItemRef
-		Fields []FieldUpdate `json:"fields"`
-	}{item, fields})
+		Fields []cliFieldUpdate `json:"fields"`
+	}{item, updates})
 	return err
 }
 
@@ -280,7 +289,23 @@ func (c *Client) call(ctx context.Context, resource, operation string, params an
 	if err != nil {
 		return nil, fmt.Errorf("encode Meegle %s %s parameters: %w", resource, operation, err)
 	}
-	stdout, stderr, runErr := c.runner.Run(ctx, c.binary, resource, operation, "--format", "json", "--envelope", "--params", string(request))
+	return c.envelope(ctx, resource, operation, "--format", "json", "--envelope", "--params", string(request))
+}
+
+func (c *Client) readIssue(ctx context.Context, resource, operation, projectKey, workItemID string, flags ...string) (json.RawMessage, error) {
+	item := []string{"--project-key", projectKey, "--work-item-id", workItemID}
+	flags = append(flags, "--format", "json", "--envelope")
+	args := append(item, "--work-item-type-key", "issue")
+	data, err := c.envelope(ctx, resource, operation, append(args, flags...)...)
+	// Some CLI versions infer the type from the ID and reject the type flag locally.
+	if err != nil && strings.Contains(err.Error(), "unknown flag: --work-item-type-key") {
+		return c.envelope(ctx, resource, operation, append(item, flags...)...)
+	}
+	return data, err
+}
+
+func (c *Client) envelope(ctx context.Context, resource, operation string, args ...string) (json.RawMessage, error) {
+	stdout, stderr, runErr := c.runner.Run(ctx, c.binary, append([]string{resource, operation}, args...)...)
 	var result struct {
 		Data  json.RawMessage `json:"data"`
 		Error json.RawMessage `json:"error"`

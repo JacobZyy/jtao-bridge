@@ -182,13 +182,22 @@ Direct move to `"resolved"` MUST be rejected with HTTP 400; callers MUST use `PO
 
 Entering `fixing` through a move or dispatch attempts the linked Meegle item's `IN PROGRESS` transition and then posts `已接手处理中`. An item already in progress receives no duplicate comment. The bridge audits the result as `transition_meegle_in_progress`. Failures appear in `externalSyncError` and leave local fixing in place.
 
+### `GET /api/bugs/detail?bugId=<id>`
+
+Returns `{ "ok": true, "card": BugCardRecord, "detail"?: BugMeegleDetail, "detailError"?: string }` for a local card ID. The card includes its linked work items. For a linked Meegle issue, `detail` includes the current status, people, story, description, images, display fields and comments. If the upstream read fails, the bridge still returns HTTP 200 with the local card and `detailError`. An unlinked card needs no upstream read.
+
+### `GET /api/bugs/resolve-fields?bugId=<id>`
+
+Returns `{ "ok": true, "bugId": string, "targetStateKey": "RESOLVED", "targetStateName": "已解决", "fields": BugResolveFieldSpec[] }`. Each unfinished field includes `fieldKey`, `fieldName`, `fieldType`, `required`, `currentValue` and `options`. Each option has an `id`, a `label` and nested `children`. Cards without a linked issue return `fields: []`. An upstream lookup failure returns HTTP 502 with an `error` message.
+
 ### `POST /api/bugs/resolve`
-Request: `{ "bugId": string, "resolutionReason": string, "transitionId"?: string, "replyInChat": boolean }`
-The board uses this human-confirmed action from any open column. Resolving a card does not cancel a running Solo job.
+
+Send `{ "bugId": string, "resolutionReason": string, "transitionId"?: string, "fields"?: { "fieldKey": string, "fieldValue": string }[], "replyInChat": boolean }`.
+The board uses this human-confirmed action from any open column. A resolved card accepts a new attempt only when `externalSyncStatus` is `sync_failed`. Each retry requires fresh confirmation and runs the resolution steps again. Resolving a card leaves any running Solo job active.
 
 1. Mints a single-use `HumanApprovalToken` inside the request handler.
-2. When `transitionId` is omitted, looks up the unique `RESOLVED` or `已解决` transition. If no match is available the card stays open. For an already resolved item the state transition is skipped. Explicit state IDs and `node:<ID>` confirmations are supported.
-3. Writes the reason to `meegleResolveFieldKey` when configured, transitions the linked work item, then posts `已解决：<reason>`. A comment failure is recorded on the card and in the audit log without preventing resolution or a requested reply.
+2. When `transitionId` is omitted, looks up the unique `RESOLVED` or `已解决` transition. If no match is available the local card stays unchanged. For an already resolved item the state transition is skipped. Explicit state IDs and `node:<ID>` confirmations are supported.
+3. Sends all fields in one update before transitioning the linked work item, then posts `已解决：<reason>`. The bridge adds the reason under `meegleResolveFieldKey` only when configured and absent from the submitted fields. A comment failure is recorded on the card and in the audit log without preventing resolution or a requested reply.
 4. Sends a Feishu chat reply ONLY if `replyInChat === true`.
 5. Updates the card to `columnStatus = "resolved"`, records `resolutionReasonFinal` and `externalSyncStatus` (`"synced"` or `"sync_failed"` with `externalSyncError`).
 

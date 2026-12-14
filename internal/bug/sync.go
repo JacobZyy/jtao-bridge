@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/JacobZyy/jtao-bridge/internal/boundary"
@@ -25,6 +26,11 @@ type MeegleBugs interface {
 
 type bugStatusReader interface {
 	GetBugStatus(ctx context.Context, item meegle.WorkItemRef) (statusKey, statusName string, err error)
+}
+
+type bugSnapshotReader interface {
+	CurrentUser(ctx context.Context) (meegle.UserInfo, error)
+	GetBugSnapshot(ctx context.Context, projectKey, workItemID string) (meegle.BugSnapshot, error)
 }
 
 type projectSearcher interface {
@@ -73,23 +79,22 @@ func (e *Engine) SyncMeegle(ctx context.Context, req SyncRequest, source MeegleB
 		projects = discovered
 	}
 	seenByProject := make(map[string]map[string]bool)
+	onlyMine := cfg.SyncOnlyAssignedToMe()
 	for _, project := range projects {
 		if err := ctx.Err(); err != nil {
 			return summary, err
 		}
 		summary.Projects++
-		if err := e.syncProject(ctx, project, source, cfg.SyncOnlyAssignedToMe(), &summary, seenByProject); err != nil {
+		if err := e.syncProject(ctx, project, source, onlyMine, &summary, seenByProject); err != nil {
 			summary.Errors = append(summary.Errors, SyncProjectError{ProjectID: project.ID, Error: err.Error()})
 			failures = append(failures, fmt.Errorf("%s: %w", project.ID, err))
 		}
 	}
 	// Multiple story mappings can query the same space. Check omissions once
 	// across all their results, including unmapped spaces only on a full sync.
-	if reader, ok := source.(bugStatusReader); ok {
-		if err := e.reconcileMissingBugs(ctx, reader, seenByProject, req.ProjectID == "", &summary); err != nil {
-			summary.Errors = append(summary.Errors, SyncProjectError{ProjectID: req.ProjectID, Error: err.Error()})
-			failures = append(failures, err)
-		}
+	if err := e.reconcileMissingBugs(ctx, source, seenByProject, req.ProjectID == "", onlyMine, &summary); err != nil {
+		summary.Errors = append(summary.Errors, SyncProjectError{ProjectID: req.ProjectID, Error: err.Error()})
+		failures = append(failures, err)
 	}
 	var detail string
 	if err := errors.Join(failures...); err != nil {
@@ -148,20 +153,20 @@ func (e *Engine) syncProject(ctx context.Context, project config.BugProjectConfi
 			return err
 		}
 		seenIDs[item.ID] = true
-		if err := e.syncMeegleBug(ctx, project, item, summary); err != nil {
+		if err := e.syncMeegleBug(ctx, project, item, onlyMine, summary); err != nil {
 			failures = append(failures, fmt.Errorf("bug %s: %w", item.ID, err))
 		}
 	}
 	return errors.Join(failures...)
 }
 
-func (e *Engine) syncMeegleBug(ctx context.Context, project config.BugProjectConfig, item meegle.Bug, summary *SyncSummary) error {
-	existing, err := e.db.GetBugCardByMeegleWorkItem(ctx, project.MeegleProjectKey, item.ID)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
+func (e *Engine) syncMeegleBug(ctx context.Context, project config.BugProjectConfig, item meegle.Bug, onlyMine bool, summary *SyncSummary) error {
+	existing, lookupErr := e.db.GetBugCardByMeegleWorkItem(ctx, project.MeegleProjectKey, item.ID)
+	if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
+		return lookupErr
 	}
 	if meegle.IsTerminalStatus(item.StatusKey, item.StatusName) {
-		if errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(lookupErr, sql.ErrNoRows) {
 			return nil // Do not import historical closed bugs.
 		}
 		return e.resolveFromUpstream(ctx, existing, item.StatusKey, item.StatusName, summary)
@@ -175,11 +180,15 @@ func (e *Engine) syncMeegleBug(ctx context.Context, project config.BugProjectCon
 	unlock := e.lockCard(id)
 	defer unlock()
 	var reopened bool
-	if existing.ColumnStatus == store.ColumnResolved && existing.ExternalSyncStatus != store.SyncInProgress {
+	var err error
+	switch {
+	case existing.ColumnStatus == store.ColumnResolved && existing.ExternalSyncStatus != store.SyncInProgress:
 		reopened, err = e.db.ReopenBugFromUpstream(ctx, id)
-		if err != nil {
-			return err
-		}
+	case onlyMine && existing.ColumnStatus == store.ColumnOutOfScope && existing.ExternalSyncStatus == store.SyncSynced:
+		reopened, err = e.db.ReopenReassignedBugFromUpstream(ctx, id)
+	}
+	if err != nil {
+		return err
 	}
 	created, updated, err := e.importMeegleBug(ctx, project, item, id)
 	switch {
@@ -207,14 +216,24 @@ func (e *Engine) resolveFromUpstream(ctx context.Context, card store.BugCard, ke
 	return err
 }
 
-// Resolution often transfers the current operator back to QA, so an
-// assigned-to-me query can omit a card as soon as it is resolved.
-func (e *Engine) reconcileMissingBugs(ctx context.Context, reader bugStatusReader, seenByProject map[string]map[string]bool, allProjects bool, summary *SyncSummary) error {
+// A card can disappear from an assigned-to-me query on either resolution
+// or reassignment. A terminal status takes precedence over operator changes.
+func (e *Engine) reconcileMissingBugs(ctx context.Context, source MeegleBugs, seenByProject map[string]map[string]bool, allProjects, onlyMine bool, summary *SyncSummary) error {
+	status, _ := source.(bugStatusReader)
+	snapshots, _ := source.(bugSnapshotReader)
+	if !onlyMine {
+		snapshots = nil
+	}
+	if status == nil && snapshots == nil {
+		return nil
+	}
 	cards, err := e.db.ListBugCards(ctx)
 	if err != nil {
 		return err
 	}
 	var failures []error
+	var me meegle.UserInfo
+	var userRead bool
 	for _, card := range cards {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -225,17 +244,75 @@ func (e *Engine) reconcileMissingBugs(ctx context.Context, reader bugStatusReade
 			continue
 		}
 		ref := meegle.WorkItemRef{ProjectKey: card.MeegleProjectKey, WorkItemID: card.MeegleWorkItemID}
+		if snapshots != nil && !userRead {
+			userRead = true
+			readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			user, err := snapshots.CurrentUser(readCtx)
+			cancel()
+			if err != nil {
+				failures = append(failures, fmt.Errorf("current Meegle user: %w", err))
+			} else {
+				me = user
+			}
+		}
+		var snapshot meegle.BugSnapshot
 		readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		key, name, err := reader.GetBugStatus(readCtx, ref)
+		if snapshots != nil {
+			snapshot, err = snapshots.GetBugSnapshot(readCtx, ref.ProjectKey, ref.WorkItemID)
+		} else {
+			snapshot.StatusKey, snapshot.StatusName, err = status.GetBugStatus(readCtx, ref)
+		}
 		cancel()
-		if err == nil && meegle.IsTerminalStatus(key, name) {
-			err = e.resolveFromUpstream(ctx, card, key, name, summary)
+		if err == nil {
+			err = e.reconcileSnapshot(ctx, card, me, snapshot, summary)
 		}
 		if err != nil {
 			failures = append(failures, fmt.Errorf("bug %s/%s: %w", ref.ProjectKey, ref.WorkItemID, err))
 		}
 	}
 	return errors.Join(failures...)
+}
+
+func (e *Engine) reconcileSnapshot(ctx context.Context, card store.BugCard, me meegle.UserInfo, snapshot meegle.BugSnapshot, summary *SyncSummary) error {
+	if meegle.IsTerminalStatus(snapshot.StatusKey, snapshot.StatusName) {
+		return e.resolveFromUpstream(ctx, card, snapshot.StatusKey, snapshot.StatusName, summary)
+	}
+	reason := reassignmentReason(me, snapshot)
+	if reason == "" {
+		return nil
+	}
+	unlock := e.lockCard(card.ID)
+	defer unlock()
+	changed, err := e.db.MarkBugReassignedFromUpstream(ctx, card.ID, reason)
+	if changed {
+		summary.Updated++
+	}
+	return err
+}
+
+func reassignmentReason(me meegle.UserInfo, snapshot meegle.BugSnapshot) string {
+	key, email := strings.TrimSpace(me.UserKey), strings.TrimSpace(me.Email)
+	if key == "" && email == "" {
+		return ""
+	}
+	operators := snapshot.CurrentStatusOperators
+	if len(operators) == 0 {
+		operators = snapshot.RoleOperators
+	}
+	var names []string
+	for _, user := range operators {
+		if (key != "" && key == strings.TrimSpace(user.UserKey)) ||
+			(email != "" && strings.EqualFold(email, strings.TrimSpace(user.Email))) {
+			return ""
+		}
+		if name := strings.TrimSpace(user.Name); name != "" {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return "已在云端转派"
+	}
+	return "已转派给 " + strings.Join(names, "、")
 }
 
 // The caller holds the card lock across reopening, refreshing and triage.

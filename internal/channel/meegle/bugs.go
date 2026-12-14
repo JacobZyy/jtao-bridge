@@ -38,33 +38,11 @@ func (c *Client) GetBugStatus(ctx context.Context, item WorkItemRef) (statusKey,
 	if err != nil {
 		return "", "", err
 	}
-	var result struct {
-		Attribute struct {
-			Status any `json:"work_item_status"`
-		} `json:"work_item_attribute"`
-		Fields []struct {
-			Key   string `json:"key"`
-			Value any    `json:"value"`
-		} `json:"work_item_fields"`
-	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.UseNumber()
-	if err := decoder.Decode(&result); err != nil {
+	result, err := decodeWorkItem(data)
+	if err != nil {
 		return "", "", fmt.Errorf("decode Meegle bug status: %w", err)
 	}
-	statusKey, statusName = bugStatus(result.Attribute.Status)
-	if statusKey == "" && statusName == "" {
-		for _, field := range result.Fields {
-			if field.Key == "work_item_status" {
-				statusKey, statusName = bugStatus(field.Value)
-				break
-			}
-		}
-	}
-	if statusKey == "" && statusName == "" {
-		return "", "", errors.New("Meegle work item has no status")
-	}
-	return statusKey, statusName, nil
+	return result.status()
 }
 
 type AuthStatus struct {

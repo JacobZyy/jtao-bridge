@@ -31,6 +31,8 @@ func (b *Bridge) Handler() http.Handler {
 	mux.HandleFunc("GET /api/bugs/events", func(w http.ResponseWriter, r *http.Request) {
 		b.events(w, r, 20*time.Second)
 	})
+	mux.HandleFunc("GET /api/bugs/detail", b.bugDetail)
+	mux.HandleFunc("GET /api/bugs/resolve-fields", b.resolveFields)
 	mux.HandleFunc("POST /api/bugs/sync", b.syncBugs)
 	mux.HandleFunc("POST /api/bugs/triage", b.triageBug)
 	mux.HandleFunc("POST /api/bugs/dispatch-fix", b.dispatchFix)

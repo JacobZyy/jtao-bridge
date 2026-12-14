@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,6 +16,11 @@ import (
 
 var ErrInvalidResolution = errors.New("invalid bug resolution")
 var ErrResolutionSyncFailed = errors.New("bug resolved locally with an external sync failure")
+
+const (
+	ResolvedStateKey  = "RESOLVED"
+	ResolvedStateName = "已解决"
+)
 
 type MeegleResolution interface {
 	FindStateTransitionID(context.Context, meegle.WorkItemRef, []string, []string) (string, string, bool, error)
@@ -42,8 +48,9 @@ type ResolveRequest struct {
 	BugID            string `json:"bugId"`
 	ResolutionReason string `json:"resolutionReason"`
 	// A node-flow work item uses "node:<node ID>". State-flow IDs are passed as-is.
-	TransitionID string `json:"transitionId"`
-	ReplyInChat  bool   `json:"replyInChat"`
+	TransitionID string               `json:"transitionId"`
+	Fields       []meegle.FieldUpdate `json:"fields"`
+	ReplyInChat  bool                 `json:"replyInChat"`
 }
 
 // ResolutionTarget lets the HTTP and CLI entry points mint a scoped approval
@@ -57,11 +64,18 @@ func (r *Resolver) ResolutionTarget(ctx context.Context, req ResolveRequest) (ga
 }
 
 func resolutionTarget(card store.BugCard, req ResolveRequest) (gateway.ResolutionTarget, error) {
-	if err := mutableCard(card); err != nil {
+	// Only resolution can reclaim a failed sync. Other card edits stay locked.
+	retry := card.ColumnStatus == store.ColumnResolved && card.ExternalSyncStatus == store.SyncFailed
+	if err := mutableCard(card); err != nil && !retry {
 		return gateway.ResolutionTarget{}, err
 	}
 	if strings.TrimSpace(req.ResolutionReason) == "" {
 		return gateway.ResolutionTarget{}, fmt.Errorf("%w: a confirmed resolution reason is required", ErrInvalidResolution)
+	}
+	for _, field := range req.Fields {
+		if strings.TrimSpace(field.FieldKey) == "" {
+			return gateway.ResolutionTarget{}, fmt.Errorf("%w: fieldKey is required", ErrInvalidResolution)
+		}
 	}
 	target := gateway.ResolutionTarget{BugID: card.ID, MeegleWorkItemID: card.MeegleWorkItemID}
 	if target.MeegleWorkItemID != "" {
@@ -114,7 +128,7 @@ func (r *Resolver) ResolveBug(ctx context.Context, req ResolveRequest, approval 
 	reason := strings.TrimSpace(req.ResolutionReason)
 	var syncErr, commentErr error
 	if plan.item.WorkItemID != "" {
-		syncErr = r.writeMeegleResolution(ctx, approval, plan, reason)
+		syncErr = r.writeMeegleResolution(ctx, approval, plan, req.Fields, reason)
 		if syncErr == nil {
 			if err := r.meegle.CommentAdd(ctx, approval, plan.item, "已解决："+reason); err != nil {
 				commentErr = fmt.Errorf("post Meegle resolution comment: %w", err)
@@ -182,11 +196,11 @@ func (r *Resolver) prepareMeegleResolution(ctx context.Context, card store.BugCa
 		plan.transitionID = requestedID
 		return plan, nil
 	}
-	current, id, found, err := r.meegle.FindStateTransitionID(ctx, plan.item, []string{"RESOLVED"}, []string{"已解决"})
+	current, id, found, err := r.meegle.FindStateTransitionID(ctx, plan.item, []string{ResolvedStateKey}, []string{ResolvedStateName})
 	if err != nil {
 		return plan, fmt.Errorf("discover Meegle RESOLVED transition: %w", err)
 	}
-	if strings.EqualFold(strings.TrimSpace(current), "RESOLVED") || strings.TrimSpace(current) == "已解决" {
+	if strings.EqualFold(strings.TrimSpace(current), ResolvedStateKey) || strings.TrimSpace(current) == ResolvedStateName {
 		return plan, nil
 	}
 	if !found || id == "" {
@@ -196,12 +210,16 @@ func (r *Resolver) prepareMeegleResolution(ctx context.Context, card store.BugCa
 	return plan, nil
 }
 
-func (r *Resolver) writeMeegleResolution(ctx context.Context, approval *gateway.HumanApprovalToken, plan meegleResolutionPlan, reason string) error {
-	if plan.fieldKey != "" {
-		// Populate the reason before a transition that may require it.
-		fields := []meegle.FieldUpdate{{FieldKey: plan.fieldKey, FieldValue: reason}}
+func (r *Resolver) writeMeegleResolution(ctx context.Context, approval *gateway.HumanApprovalToken, plan meegleResolutionPlan, fields []meegle.FieldUpdate, reason string) error {
+	// One approved update supplies all prerequisites. An explicit value wins over the default reason.
+	if plan.fieldKey != "" && !slices.ContainsFunc(fields, func(field meegle.FieldUpdate) bool {
+		return field.FieldKey == plan.fieldKey
+	}) {
+		fields = append(slices.Clip(fields), meegle.FieldUpdate{FieldKey: plan.fieldKey, FieldValue: reason})
+	}
+	if len(fields) > 0 {
 		if err := r.meegle.Update(ctx, approval, plan.item, fields); err != nil {
-			return fmt.Errorf("backfill Meegle resolution reason: %w", err)
+			return fmt.Errorf("update Meegle resolution fields: %w", err)
 		}
 	}
 	var err error

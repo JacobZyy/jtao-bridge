@@ -320,14 +320,69 @@ func TestResolveRequiresApprovalAndHonorsReplyFlag(t *testing.T) {
 				if card.ExternalSyncStatus != store.SyncFailed || !strings.Contains(card.ExternalSyncError, "Meegle unavailable") {
 					t.Fatalf("failed resolution = %+v", card)
 				}
-			} else if card.ExternalSyncStatus != store.SyncSynced || card.ExternalSyncError != "" {
-				t.Fatalf("sync result = %+v", card)
+			} else {
+				if card.ExternalSyncStatus != store.SyncSynced || card.ExternalSyncError != "" {
+					t.Fatalf("sync result = %+v", card)
+				}
+				post(t, b, "/api/bugs/resolve", body, http.StatusBadRequest)
 			}
-			post(t, b, "/api/bugs/resolve", body, http.StatusBadRequest)
 			if !reflect.DeepEqual(calls, tc.calls) {
 				t.Fatalf("write calls = %v, want %v", calls, tc.calls)
 			}
 		})
+	}
+}
+
+func TestResolveRetriesFailedFieldUpdateWithExplicitValues(t *testing.T) {
+	b := bridgeFixture(t)
+	addCard(t, b, store.BugCard{
+		ID: "bug", MeegleProjectKey: "frontend", MeegleWorkItemID: "42",
+		ColumnStatus: store.ColumnPendingVerify, WorkspaceRoot: b.currentConfig().Projects[0].WorkspaceRoot,
+	})
+	var calls []string
+	b.meegle = meegle.New("", testRunner(func(ctx context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		op := strings.Join(args[:2], " ")
+		calls = append(calls, op)
+		if op == "workitem update" {
+			saved, err := b.db.GetBugCard(ctx, "bug")
+			if err != nil || saved.ExternalSyncStatus != store.SyncInProgress || saved.ExternalSyncError != "" {
+				t.Fatalf("update without sync claim: %+v, %v", saved, err)
+			}
+			if len(calls) == 1 {
+				return nil, nil, errors.New("missing category")
+			}
+			assertWireJSON(t, []byte(args[len(args)-1]), `{
+				"project_key":"frontend","work_item_id":"42","fields":[
+					{"field_key":"category","field_value":"leaf-1"},
+					{"field_key":"resolution_reason","field_value":"Edited notes"}
+				]
+			}`)
+		}
+		return []byte(`{"data":{}}`), nil, nil
+	}))
+	const path = "/api/bugs/resolve"
+	const base = `{"bugId":"bug","resolutionReason":"Verified","transitionId":"finish","replyInChat":false`
+	for _, invalid := range []string{
+		`{"fieldKey":" ", "fieldValue":"notes"}`,
+		`{"field_key":"category","field_value":"leaf"}`,
+		`{"fieldKey":"category","fieldValue":42}`,
+	} {
+		post(t, b, path, base+`,"fields":[`+invalid+`]}`, http.StatusBadRequest)
+	}
+	first := responseAs[store.BugCardWithLinks](t, post(t, b, path, base+`}`, http.StatusOK))
+	if first.ColumnStatus != store.ColumnResolved || first.ExternalSyncStatus != store.SyncFailed ||
+		!strings.Contains(first.ExternalSyncError, "missing category") || !reflect.DeepEqual(calls, []string{"workitem update"}) {
+		t.Fatalf("first attempt = %+v, calls = %v", first, calls)
+	}
+	retry := base + `,"fields":[{"fieldKey":"category","fieldValue":"leaf-1"},{"fieldKey":"resolution_reason","fieldValue":"Edited notes"}]}`
+	card := responseAs[store.BugCardWithLinks](t, post(t, b, path, retry, http.StatusOK))
+	if card.ColumnStatus != store.ColumnResolved || card.ExternalSyncStatus != store.SyncSynced ||
+		card.ExternalSyncError != "" || card.ResolutionReasonFinal != "Verified" {
+		t.Fatalf("retry = %+v", card)
+	}
+	post(t, b, path, retry, http.StatusBadRequest)
+	if want := []string{"workitem update", "workitem update", "workflow transition-state", "comment add"}; !reflect.DeepEqual(calls, want) {
+		t.Fatalf("calls = %v, want %v", calls, want)
 	}
 }
 

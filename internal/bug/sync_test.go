@@ -44,6 +44,166 @@ func (s *statusSource) GetBugStatus(ctx context.Context, item meegle.WorkItemRef
 	return s.status(ctx, item)
 }
 
+type snapshotSource struct {
+	syncSource
+	me        meegle.UserInfo
+	userErr   error
+	userReads int
+	reads     []meegle.WorkItemRef
+	snapshots map[string]meegle.BugSnapshot
+}
+
+func (s *snapshotSource) CurrentUser(context.Context) (meegle.UserInfo, error) {
+	s.userReads++
+	return s.me, s.userErr
+}
+
+func (s *snapshotSource) GetBugSnapshot(ctx context.Context, projectKey, workItemID string) (meegle.BugSnapshot, error) {
+	s.reads = append(s.reads, meegle.WorkItemRef{ProjectKey: projectKey, WorkItemID: workItemID})
+	if _, ok := ctx.Deadline(); !ok {
+		return meegle.BugSnapshot{}, errors.New("no snapshot deadline")
+	}
+	if snapshot, ok := s.snapshots[workItemID]; ok {
+		return snapshot, nil
+	}
+	return meegle.BugSnapshot{}, errors.New("snapshot unavailable")
+}
+
+func TestSyncReassignedAndReturnedBug(t *testing.T) {
+	triages := 0
+	engine, cfg := engineFixture(t, true, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
+		triages++
+		return frontendFinding()
+	}), nil)
+	engine.currentConfig = func() config.Config { return cfg }
+	ctx := t.Context()
+	project := cfg.Projects[0]
+	ref := meegle.WorkItemRef{ProjectKey: project.MeegleProjectKey, WorkItemID: "42"}
+	req := SyncRequest{ProjectID: project.ID}
+	if err := engine.db.CreateBugCard(ctx, store.BugCard{
+		ID: "local", Title: "Cart", SourceType: store.SourceMeegle, ColumnStatus: store.ColumnPendingVerify,
+		MeegleProjectKey: ref.ProjectKey, MeegleWorkItemID: ref.WorkItemID, BoundaryVerdict: store.BoundaryFrontendLocal,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	me := meegle.UserInfo{UserKey: "owner", Email: "me@example.invalid"}
+	source := &snapshotSource{me: me, snapshots: map[string]meegle.BugSnapshot{
+		ref.WorkItemID: {
+			StatusKey: "OPEN", RoleOperators: []meegle.UserInfo{me},
+			CurrentStatusOperators: []meegle.UserInfo{{UserKey: "a", Name: "Alex"}, {UserKey: "b", Name: "Taylor"}},
+		},
+	}}
+	sync := func(wantUpdated int) store.BugCard {
+		t.Helper()
+		summary, err := engine.SyncMeegle(ctx, req, source)
+		if err != nil || len(summary.Errors) != 0 || summary.Created != 0 || summary.Updated != wantUpdated {
+			t.Fatalf("sync = %+v, %v", summary, err)
+		}
+		return onlyCard(t, engine)
+	}
+	first := sync(1)
+	if first.ColumnStatus != store.ColumnOutOfScope || first.BoundaryVerdict != store.BoundaryOutOfScopeBackend ||
+		first.ExternalSyncStatus != store.SyncSynced || first.BoundaryReason != "已转派给 Alex、Taylor" || triages != 0 {
+		t.Fatalf("reassigned card = %+v, triages = %d", first, triages)
+	}
+	if got := sync(0); !reflect.DeepEqual(first, got) {
+		t.Fatalf("repeated reassignment changed card = %+v", got)
+	}
+	// A query that returns everyone's work cannot establish a return to me.
+	cfg.OnlyAssignedToMe = new(bool)
+	source.items = map[string][]meegle.Bug{ref.ProjectKey: {{ID: ref.WorkItemID, Title: first.Title, StatusKey: "OPEN"}}}
+	if got := sync(0); !reflect.DeepEqual(first, got) || triages != 0 {
+		t.Fatalf("unfiltered query reopened card = %+v", got)
+	}
+	cfg.OnlyAssignedToMe = nil
+	got := sync(1)
+	if got.ID != first.ID || got.ColumnStatus != store.ColumnTriaging || got.BoundaryVerdict != store.BoundaryFrontendLocal ||
+		got.BoundaryReason != frontendFinding().Reason || got.ExternalSyncStatus != store.SyncNotSynced || triages != 1 {
+		t.Fatalf("returned card = %+v, triages = %d", got, triages)
+	}
+	if repeated := sync(0); !reflect.DeepEqual(got, repeated) || triages != 1 || source.userReads != 2 ||
+		!slices.Equal(source.reads, []meegle.WorkItemRef{ref, ref}) {
+		t.Fatalf("repeat sync = %+v, triages = %d, user reads = %d, snapshots = %+v", repeated, triages, source.userReads, source.reads)
+	}
+}
+
+func TestSyncMissingSnapshots(t *testing.T) {
+	engine, cfg := engineFixture(t, false, nil, nil)
+	project := cfg.Projects[0]
+	ctx := t.Context()
+	for _, id := range []string{"by-key", "by-email", "role", "unnamed", "closed", "failed", "syncing"} {
+		card := store.BugCard{ID: id, Title: id, SourceType: store.SourceMeegle, ColumnStatus: store.ColumnNeedsHuman,
+			MeegleProjectKey: project.MeegleProjectKey, MeegleWorkItemID: id}
+		if id == "syncing" {
+			card.ExternalSyncStatus = store.SyncInProgress
+		}
+		if err := engine.db.CreateBugCard(ctx, card); err != nil {
+			t.Fatal(err)
+		}
+	}
+	source := &snapshotSource{
+		me: meegle.UserInfo{UserKey: "me", Email: "me@example.invalid"},
+		snapshots: map[string]meegle.BugSnapshot{
+			"by-key":   {StatusKey: "OPEN", CurrentStatusOperators: []meegle.UserInfo{{UserKey: "other"}, {UserKey: "me"}}},
+			"by-email": {StatusKey: "OPEN", RoleOperators: []meegle.UserInfo{{Email: "ME@example.invalid"}}},
+			"role":     {StatusKey: "OPEN", RoleOperators: []meegle.UserInfo{{UserKey: "other", Name: "Sam"}}},
+			"unnamed":  {StatusKey: "OPEN", CurrentStatusOperators: []meegle.UserInfo{{UserKey: "other"}}},
+			"closed":   {StatusName: "已解决", CurrentStatusOperators: []meegle.UserInfo{{UserKey: "other"}}},
+		},
+	}
+	summary, err := engine.SyncMeegle(ctx, SyncRequest{ProjectID: project.ID}, source)
+	if err != nil || summary.Updated != 3 || len(summary.Errors) != 1 || !strings.Contains(summary.Errors[0].Error, "failed: snapshot unavailable") ||
+		source.userReads != 1 || len(source.reads) != 6 {
+		t.Fatalf("sync = %+v, %v, user reads = %d, snapshots = %+v", summary, err, source.userReads, source.reads)
+	}
+	cards, err := engine.db.ListBugCards(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, card := range cards {
+		want, reason := store.ColumnNeedsHuman, ""
+		switch card.ID {
+		case "closed":
+			want = store.ColumnResolved
+		case "role":
+			want, reason = store.ColumnOutOfScope, "已转派给 Sam"
+		case "unnamed":
+			want, reason = store.ColumnOutOfScope, "已在云端转派"
+		}
+		if card.ColumnStatus != want || card.BoundaryReason != reason {
+			t.Errorf("unexpected reconciliation = %+v", card)
+		}
+	}
+}
+
+func TestSyncIdentityFailureStillResolvesTerminalCards(t *testing.T) {
+	engine, cfg := engineFixture(t, false, nil, nil)
+	project := cfg.Projects[0]
+	ctx := t.Context()
+	for _, id := range []string{"open", "closed"} {
+		if err := engine.db.CreateBugCard(ctx, store.BugCard{
+			ID: id, SourceType: store.SourceMeegle, MeegleProjectKey: project.MeegleProjectKey, MeegleWorkItemID: id,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	source := &snapshotSource{userErr: errors.New("identity unavailable"), snapshots: map[string]meegle.BugSnapshot{
+		"open":   {StatusKey: "OPEN", CurrentStatusOperators: []meegle.UserInfo{{UserKey: "other"}}},
+		"closed": {StatusKey: "CLOSED"},
+	}}
+	summary, err := engine.SyncMeegle(ctx, SyncRequest{}, source)
+	if err != nil || summary.Updated != 1 || len(summary.Errors) != 1 || !strings.Contains(summary.Errors[0].Error, "identity unavailable") ||
+		source.userReads != 1 || len(source.reads) != 2 {
+		t.Fatalf("sync = %+v, %v, source = %+v", summary, err, source)
+	}
+	for id, want := range map[string]store.ColumnStatus{"open": store.ColumnTriaging, "closed": store.ColumnResolved} {
+		got, err := engine.db.GetBugCard(ctx, id)
+		if err != nil || got.ColumnStatus != want {
+			t.Errorf("%s = %+v, %v", id, got, err)
+		}
+	}
+}
+
 func TestSyncDiscoversSpacesOnlyWithoutEnabledProjects(t *testing.T) {
 	engine, cfg := engineFixture(t, false, nil, nil)
 	engine.currentConfig = func() config.Config { return cfg }

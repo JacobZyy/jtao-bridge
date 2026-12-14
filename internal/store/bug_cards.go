@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -238,7 +239,8 @@ func (s *Store) SetBugFixSyncError(ctx context.Context, id, detail string) error
 // StartBugResolution claims a card before an approved write can reach Meegle or Feishu.
 func (s *Store) StartBugResolution(ctx context.Context, id string) error {
 	return s.execExisting(ctx, `UPDATE bug_cards SET external_sync_status = ?, external_sync_error = '', updated_at = ?
-        WHERE id = ?`+mutableCardCondition, SyncInProgress, time.Now().UTC(), id, ColumnResolved, SyncInProgress)
+        WHERE id = ? AND external_sync_status <> ? AND (column_status <> ? OR external_sync_status = ?)`,
+		SyncInProgress, time.Now().UTC(), id, SyncInProgress, ColumnResolved, SyncFailed)
 }
 
 func (s *Store) FinishBugResolution(ctx context.Context, card BugCard) error {
@@ -263,6 +265,27 @@ func (s *Store) ReopenBugFromUpstream(ctx context.Context, id string) (bool, err
             resolution_reason_final = '', updated_at = ?
         WHERE id = ? AND column_status = ? AND external_sync_status <> ?`,
 		ColumnTriaging, BoundaryUnknown, SyncNotSynced, time.Now().UTC(), id, ColumnResolved, SyncInProgress)
+	return count > 0, err
+}
+
+func (s *Store) MarkBugReassignedFromUpstream(ctx context.Context, id, reason string) (bool, error) {
+	reason = strings.TrimSpace(reason)
+	count, err := s.changedRows(ctx, `UPDATE bug_cards
+        SET column_status = ?, boundary_verdict = ?, boundary_reason = ?,
+            external_sync_status = ?, external_sync_error = '', updated_at = ?
+        WHERE id = ?`+mutableCardCondition+`
+          AND (column_status <> ? OR external_sync_status <> ? OR boundary_reason <> ?)`,
+		ColumnOutOfScope, BoundaryOutOfScopeBackend, reason, SyncSynced, time.Now().UTC(),
+		id, ColumnResolved, SyncInProgress, ColumnOutOfScope, SyncSynced, reason)
+	return count > 0, err
+}
+
+func (s *Store) ReopenReassignedBugFromUpstream(ctx context.Context, id string) (bool, error) {
+	count, err := s.changedRows(ctx, `UPDATE bug_cards
+        SET column_status = ?, boundary_verdict = ?, boundary_reason = '',
+            external_sync_status = ?, external_sync_error = '', updated_at = ?
+        WHERE id = ? AND column_status = ? AND external_sync_status = ?`,
+		ColumnTriaging, BoundaryUnknown, SyncNotSynced, time.Now().UTC(), id, ColumnOutOfScope, SyncSynced)
 	return count > 0, err
 }
 

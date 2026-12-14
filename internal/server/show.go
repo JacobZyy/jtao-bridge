@@ -6,9 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"html"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -50,10 +48,11 @@ func (b *Bridge) ShowBug(ctx context.Context, req ShowBugRequest) (BugContext, e
 	if err != nil {
 		return BugContext{}, err
 	}
+	_, images := meegle.SplitDescription(card.Description)
 	result := BugContext{
 		Card:      linked,
 		Project:   b.projectForBug(card),
-		ImageURLs: bugImageURLs(card.Description),
+		ImageURLs: images,
 	}
 	if (req.Live || req.WithComments) && card.MeegleProjectKey != "" && card.MeegleWorkItemID != "" {
 		item := meegle.WorkItemRef{ProjectKey: card.MeegleProjectKey, WorkItemID: card.MeegleWorkItemID}
@@ -90,25 +89,4 @@ func (b *Bridge) projectForBug(card store.BugCard) *config.BugProjectConfig {
 		}
 	}
 	return cmp.Or(byKey, byChat)
-}
-
-// Match both formats in one pass so mixed Markdown and HTML keep their source order.
-var bugImagePattern = regexp.MustCompile(
-	`(?i)!\[[^\]\n]*\]\(\s*<?(https?://(?:[^\s()<>]|\([^\s()]*\))+)>?(?:\s+"[^"]*"|\s+'[^']*')?\s*\)` +
-		`|<img\b[^>]*?\s+src\s*=\s*["'](https?://[^\s"'<>]+)["']`)
-
-func bugImageURLs(description string) []string {
-	urls := []string{}
-	seen := make(map[string]bool)
-	for _, match := range bugImagePattern.FindAllStringSubmatch(description, -1) {
-		url := match[1]
-		if url == "" {
-			url = html.UnescapeString(match[2])
-		}
-		if !seen[url] {
-			seen[url] = true
-			urls = append(urls, url)
-		}
-	}
-	return urls
 }

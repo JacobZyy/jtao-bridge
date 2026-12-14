@@ -148,6 +148,7 @@ func TestSyncAutoBindsLinkedStoryAndReusesWorkspace(t *testing.T) {
 	}
 	project := saved.Projects[0]
 	if !project.Enabled || project.MeegleProjectKey != "frontend" || project.MeegleStoryID != "42" ||
+		project.StoryWorkspaceRoot != filepath.Join(filepath.Dir(os.Getenv("JTAO_BRIDGE_CONFIG")), "stories", "story-42") ||
 		project.WorkspaceRoot != workspace || project.TargetBranch != "release/42" || len(project.BoundRepos) != 1 {
 		t.Fatalf("saved project = %+v", project)
 	}
@@ -235,6 +236,11 @@ func TestBindProjectUpsertsStoryAndChat(t *testing.T) {
 	}
 	if first.SyncSummary == nil || first.SyncSummary.Created != 1 || len(first.SyncSummary.Errors) != 0 {
 		t.Fatalf("bind sync = %+v", first.SyncSummary)
+	}
+	manifest, err := os.ReadFile(filepath.Join(p.StoryWorkspaceRoot, "STORY_REPOS.md"))
+	if err != nil || !strings.Contains(string(manifest), frontend) || !strings.Contains(string(manifest), "release/42") ||
+		!strings.Contains(string(manifest), "other-web") || !strings.Contains(string(manifest), "(not cloned locally)") {
+		t.Fatalf("bound manifest = %q, %v", manifest, err)
 	}
 	data, err := os.ReadFile(inputFile)
 	if err != nil {
@@ -330,15 +336,69 @@ func TestHTTPProjectBindingAndResolverConfig(t *testing.T) {
 	post(t, b, bindRoute, `{}`, http.StatusBadRequest)
 	body := fmt.Sprintf(`{"projectKey":"frontend","storyId":"42","chatId":"oc_http","workspaceRoot":%q,"syncAfterBind":false}`, workspace)
 	bound := responseAs[BindResult](t, post(t, b, bindRoute, body, http.StatusOK))
+	wantRoot := filepath.Join(filepath.Dir(os.Getenv("JTAO_BRIDGE_CONFIG")), "stories", "story-42")
 	if bound.Project.WorkspaceRoot != workspace || bound.Project.MeegleStoryName != "Checkout story" ||
+		bound.Project.StoryWorkspaceRoot != wantRoot ||
 		!slices.Equal(bound.Project.FeishuChatIDs, []string{"oc_http"}) || bound.SyncSummary != nil {
 		t.Fatalf("HTTP bind = %+v", bound)
+	}
+	saved, err := config.Load()
+	if err != nil || !slices.ContainsFunc(saved.Projects, func(p config.BugProjectConfig) bool {
+		return p.ID == bound.Project.ID && p.StoryWorkspaceRoot == wantRoot
+	}) {
+		t.Fatalf("saved binding = %+v, %v", saved.Projects, err)
 	}
 	post(t, b, unbindRoute, `{}`, http.StatusBadRequest)
 	post(t, b, unbindRoute, `{"projectId":"absent"}`, http.StatusNotFound)
 	unbound := responseAs[UnbindResult](t, post(t, b, unbindRoute, `{"chatId":"oc_http"}`, http.StatusOK))
 	if !slices.Equal(unbound.RemovedChatIDs, []string{"oc_http"}) || slices.Contains(b.currentConfig().EffectiveAllowedChatIDs(), "oc_http") {
 		t.Fatalf("HTTP unbind = %+v", unbound)
+	}
+}
+
+func TestHTTPStoryWorkspacesForExistingBindings(t *testing.T) {
+	for _, route := range []string{"/api/bugs/overview", "/api/bugs/config"} {
+		t.Run(route, func(t *testing.T) {
+			b := bridgeFixture(t)
+			cfg := b.currentConfig()
+			story, multi, single := cfg.Projects[0], cfg.Projects[0], cfg.Projects[0]
+			story.MeegleStoryID = "42"
+			multi.ID = "store"
+			multi.BoundRepos = []config.BoundRepo{{WorkspaceRoot: "/web"}, {WorkspaceRoot: "/api"}}
+			single.ID = "single"
+			cfg.Projects = []config.BugProjectConfig{story, multi, single}
+			b.config.Store(&cfg)
+			base := filepath.Join(filepath.Dir(os.Getenv("JTAO_BRIDGE_CONFIG")), "stories")
+			// Both endpoints expose the same projects array.
+			read := func() []config.BugProjectConfig {
+				t.Helper()
+				got := responseAs[config.Config](t, request(t, b, http.MethodGet, route, "", http.StatusOK))
+				if len(got.Projects) != 3 {
+					t.Fatalf("projects = %+v", got.Projects)
+				}
+				return got.Projects
+			}
+			projects := read()
+			if projects[0].StoryWorkspaceRoot != filepath.Join(base, "story-42") ||
+				projects[1].StoryWorkspaceRoot != filepath.Join(base, "project-store") || projects[2].StoryWorkspaceRoot != "" {
+				t.Fatalf("story workspaces = %+v", projects)
+			}
+			if b.currentConfig().Projects[0].StoryWorkspaceRoot != "" {
+				t.Fatal("snapshot mutated the existing binding")
+			}
+			// Block one manifest regardless of the permissions of the test user.
+			path := filepath.Join(projects[0].StoryWorkspaceRoot, "STORY_REPOS.md")
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if got := read(); got[0].StoryWorkspaceRoot != "" || got[0].WorkspaceRoot != story.WorkspaceRoot ||
+				got[1].StoryWorkspaceRoot != projects[1].StoryWorkspaceRoot {
+				t.Fatalf("snapshot with unavailable manifest = %+v", got)
+			}
+		})
 	}
 }
 

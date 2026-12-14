@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -24,7 +26,7 @@ func TestShowBugLocalAndMeegleIDs(t *testing.T) {
 	project.BoundRepos = []config.BoundRepo{{Name: "web", WorkspaceRoot: project.WorkspaceRoot, Branch: project.TargetBranch}}
 	disabled, other := project, project
 	disabled.ID, disabled.Enabled = "disabled", false
-	other.ID, other.WorkspaceRoot = "other", "/other"
+	other.ID, other.WorkspaceRoot, other.MeegleStoryID = "other", "/other", "43"
 	cfg.Projects = []config.BugProjectConfig{disabled, other, project}
 	b.config.Store(&cfg)
 	card := store.BugCard{
@@ -42,6 +44,8 @@ func TestShowBugLocalAndMeegleIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantImages := []string{"https://img.test/a.png", "https://img.test/b?a=1&b=2", "https://img.test/c(1).png"}
+	stories := filepath.Join(filepath.Dir(os.Getenv("JTAO_BRIDGE_CONFIG")), "stories")
+	project.StoryWorkspaceRoot = filepath.Join(stories, "story-42")
 	for _, id := range []string{"  bug_checkout ", " #7207335809\n", "7207335809"} {
 		got, err := b.ShowBug(t.Context(), ShowBugRequest{ID: id})
 		if err != nil {
@@ -53,9 +57,15 @@ func TestShowBugLocalAndMeegleIDs(t *testing.T) {
 		if !reflect.DeepEqual(got.Project, &project) {
 			t.Fatalf("ShowBug(%q) project = %+v", id, got.Project)
 		}
+		if !strings.Contains(got.Text(), "storyWorkspaceRoot: "+project.StoryWorkspaceRoot) {
+			t.Fatalf("ShowBug(%q) text = %q", id, got.Text())
+		}
 		if !slices.Equal(got.ImageURLs, wantImages) {
 			t.Fatalf("ShowBug(%q) images = %q", id, got.ImageURLs)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(stories, "story-43")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected workspace for unrelated project, stat error = %v", err)
 	}
 }
 
@@ -91,6 +101,10 @@ func TestShowBugProjectFallbacks(t *testing.T) {
 		got, err := b.ShowBug(t.Context(), ShowBugRequest{ID: tc.want, WithComments: true})
 		if err != nil || got.Project == nil || got.Project.ID != tc.want || got.Live != nil {
 			t.Errorf("key %q: got project %+v, live %+v, err %v", tc.key, got.Project, got.Live, err)
+		}
+		data, err := json.Marshal(got)
+		if err != nil || strings.Contains(string(data), "storyWorkspaceRoot") || strings.Contains(got.Text(), "storyWorkspaceRoot") {
+			t.Errorf("unexpected story workspace in %s or %q, %v", data, got.Text(), err)
 		}
 	}
 }

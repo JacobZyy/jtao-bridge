@@ -61,6 +61,7 @@ func newBugCommand() *cobra.Command {
 
 func newShowCommand() *cobra.Command {
 	var req server.ShowBugRequest
+	var text bool
 	cmd := &cobra.Command{
 		Use: "show BUG_ID_OR_MEEGLE_ID", Short: "Show a local bug card, linked work items, project, and images", Args: cobra.ExactArgs(1),
 		RunE: withBridge(func(cmd *cobra.Command, args []string, bridge *server.Bridge) error {
@@ -69,9 +70,14 @@ func newShowCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if text {
+				_, err := fmt.Fprint(cmd.OutOrStdout(), result.Text())
+				return err
+			}
 			return printJSON(cmd, result)
 		}),
 	}
+	cmd.Flags().BoolVar(&text, "text", false, "Print a plain-text summary instead of JSON")
 	cmd.Flags().BoolVar(&req.Live, "live", false, "Fetch the current Meegle work item and comments")
 	cmd.Flags().BoolVar(&req.WithComments, "with-comments", false, "Fetch Meegle comments without requiring --live")
 	return cmd

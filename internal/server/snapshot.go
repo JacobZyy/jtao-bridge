@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -204,9 +205,24 @@ func wireConfig(cfg config.Config) config.Config {
 	cfg.WorkspaceRoots = append([]string{}, cfg.WorkspaceRoots...)
 	cfg.Projects = append([]config.BugProjectConfig{}, cfg.Projects...)
 	for i := range cfg.Projects {
-		cfg.Projects[i] = wireProject(cfg.Projects[i])
+		cfg.Projects[i] = snapshotProject(cfg.Projects[i])
 	}
 	return cfg
+}
+
+func storyWorkspaceRoot(project config.ProjectMapping) (string, error) {
+	path, err := config.ConfigPath()
+	if err != nil {
+		return "", err
+	}
+	return bug.EnsureStoryWorkspace(filepath.Dir(path), project)
+}
+
+func snapshotProject(project config.BugProjectConfig) config.BugProjectConfig {
+	// Derive the path even for older bindings. An unavailable manifest should
+	// only omit the path from this snapshot, leaving the saved binding intact.
+	project.StoryWorkspaceRoot, _ = storyWorkspaceRoot(project)
+	return wireProject(project)
 }
 
 func wireProject(project config.BugProjectConfig) config.BugProjectConfig {

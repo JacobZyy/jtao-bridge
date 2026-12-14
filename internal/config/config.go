@@ -58,6 +58,7 @@ type BugProjectConfig struct {
 	MeegleStoryFieldKey   string       `json:"meegleStoryFieldKey,omitempty"`
 	FeishuChatIDs         []string     `json:"feishuChatIds"`
 	WorkspaceRoot         string       `json:"workspaceRoot"`
+	StoryWorkspaceRoot    string       `json:"storyWorkspaceRoot,omitempty"`
 	RepoRole              RepoRole     `json:"repoRole"`
 	TargetBranch          string       `json:"targetBranch,omitempty"`
 	BoundRepos            []BoundRepo  `json:"boundRepos,omitempty"`
@@ -69,6 +70,9 @@ type BugProjectConfig struct {
 	MeegleRoleHints       []string     `json:"meegleRoleHints,omitempty"`
 	Enabled               bool         `json:"enabled"`
 }
+
+// ProjectMapping is the project configuration shared by a story and its repositories.
+type ProjectMapping = BugProjectConfig
 
 type BoundRepo struct {
 	Name          string   `json:"name"`

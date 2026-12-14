@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -72,13 +73,14 @@ func (b *Bridge) ShowBug(ctx context.Context, req ShowBugRequest) (BugContext, e
 
 func (b *Bridge) projectForBug(card store.BugCard) *config.BugProjectConfig {
 	var byKey, byChat *config.BugProjectConfig
-	for _, project := range b.ListProjects() {
+	for _, project := range b.currentConfig().Projects {
 		if !project.Enabled {
 			continue
 		}
 		if card.MeegleProjectKey != "" && card.MeegleProjectKey == project.MeegleProjectKey {
 			if card.WorkspaceRoot != "" && filepath.Clean(card.WorkspaceRoot) == filepath.Clean(project.WorkspaceRoot) {
-				return &project
+				byKey = &project
+				break
 			}
 			if byKey == nil {
 				byKey = &project
@@ -88,5 +90,42 @@ func (b *Bridge) projectForBug(card store.BugCard) *config.BugProjectConfig {
 			byChat = &project
 		}
 	}
-	return cmp.Or(byKey, byChat)
+	selected := cmp.Or(byKey, byChat)
+	if selected == nil {
+		return nil
+	}
+	project := snapshotProject(*selected)
+	return &project
+}
+
+func (result BugContext) Text() string {
+	var out strings.Builder
+	fmt.Fprintf(&out, "%s [%s] %s\n", result.Card.ID, result.Card.ColumnStatus, result.Card.Title)
+	if result.Card.Description != "" {
+		fmt.Fprintln(&out, result.Card.Description)
+	}
+	if project := result.Project; project != nil {
+		fmt.Fprintln(&out, "Project:", describeProject(*project))
+		if project.StoryWorkspaceRoot != "" {
+			fmt.Fprintln(&out, "storyWorkspaceRoot:", project.StoryWorkspaceRoot)
+		}
+	}
+	for _, link := range result.Card.LinkedWorkItems {
+		fmt.Fprintln(&out, "Work item:", link.WorkItemID, link.Title, link.Branch)
+	}
+	for _, url := range result.ImageURLs {
+		fmt.Fprintln(&out, "Image:", url)
+	}
+	if live := result.Live; live != nil {
+		if len(live.WorkItem) != 0 {
+			fmt.Fprintln(&out, "Meegle work item:", string(live.WorkItem))
+		}
+		if len(live.Comments) != 0 {
+			fmt.Fprintln(&out, "Comments:", string(live.Comments))
+		}
+		if live.Error != "" {
+			fmt.Fprintln(&out, "Meegle error:", live.Error)
+		}
+	}
+	return out.String()
 }

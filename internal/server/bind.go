@@ -322,13 +322,18 @@ func (b *Bridge) saveBinding(ctx context.Context, story meegle.StoryInfo, opts b
 		project.FeishuChatIDs = append(slices.Clone(project.FeishuChatIDs), opts.chatID)
 	}
 	selectBindingWorkspace(&project, opts.workspaceRoot, opts.repos)
+	root, err := storyWorkspaceRoot(project)
+	if err != nil {
+		return config.BugProjectConfig{}, fmt.Errorf("prepare story workspace: %w", err)
+	}
+	project.StoryWorkspaceRoot = root
 	cfg.Projects = slices.Clone(cfg.Projects)
 	if index < 0 {
 		cfg.Projects = append(cfg.Projects, project)
 	} else {
 		cfg.Projects[index] = project
 	}
-	_, err := b.saveConfig(cfg)
+	_, err = b.saveConfig(cfg)
 	return project, err
 }
 

@@ -58,6 +58,51 @@ func TestReadCommands(t *testing.T) {
 	}
 }
 
+func TestGetBugStatus(t *testing.T) {
+	const params = `{"project_key":"proj","work_item_id":"9007199254740993"}`
+	item := WorkItemRef{ProjectKey: "proj", WorkItemID: "9007199254740993"}
+	for _, tc := range []struct {
+		test, data, key, name string
+	}{
+		{"attribute takes precedence", `{
+			"work_item_attribute":{"work_item_status":{"key":"RESOLVED","name":"已解决"}},
+			"work_item_fields":[{"key":"work_item_status","value":{"key":"OPEN","name":"打开"}}]
+		}`, "RESOLVED", "已解决"},
+		{"name only", `{"work_item_attribute":{"work_item_status":{"name":"已关闭"}}}`, "", "已关闭"},
+		{"status field", `{"work_item_attribute":{"work_item_status":null},"work_item_fields":[
+			{"key":"name","value":"Other field"},
+			{"key":"work_item_status","value":{"key":"REOPENED","name":"重新打开"}}
+		]}`, "REOPENED", "重新打开"},
+		{"label list", `{"work_item_fields":[{"key":"work_item_status",
+			"value":{"key_label_value_list":[{"key":"CLOSED","label":"已关闭"}]}}]}`, "CLOSED", "已关闭"},
+		{"plain status", `{"work_item_fields":[{"key":"work_item_status","value":"RESOLVED"}]}`, "RESOLVED", "RESOLVED"},
+	} {
+		t.Run(tc.test, func(t *testing.T) {
+			client := readFixtureClient(t, readFixture{"workitem", "get", params, tc.data})
+			key, name, err := client.GetBugStatus(t.Context(), item)
+			if err != nil || key != tc.key || name != tc.name {
+				t.Fatalf("status = %q, %q, %v, want %q, %q", key, name, err, tc.key, tc.name)
+			}
+		})
+	}
+}
+
+func TestGetBugStatusErrors(t *testing.T) {
+	for _, tc := range []struct{ response, want string }{
+		{`{"error":{"message":"permission denied"}}`, "permission denied"},
+		{`{"data":[]}`, "decode Meegle bug status"},
+		{`{"data":{"work_item_fields":[{"key":"name","value":"CLOSED"}]}}`, "no status"},
+	} {
+		client := New("", runnerFunc(func(context.Context, string, ...string) ([]byte, []byte, error) {
+			return []byte(tc.response), nil, nil
+		}))
+		key, name, err := client.GetBugStatus(t.Context(), WorkItemRef{ProjectKey: "proj", WorkItemID: "42"})
+		if err == nil || !strings.Contains(err.Error(), tc.want) || key != "" || name != "" {
+			t.Errorf("status for %s = %q, %q, %v", tc.response, key, name, err)
+		}
+	}
+}
+
 func TestFindStateTransitionID(t *testing.T) {
 	const params = `{"project_key":"proj","work_item_id":"42","work_item_type":"issue","user_key":"current_login_user()"}`
 	const data = `{"state_key":"OPEN","state_name":"打开","transition":[

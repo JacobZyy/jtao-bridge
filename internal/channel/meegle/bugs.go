@@ -33,6 +33,40 @@ func IsTerminalStatus(statusKey, statusName string) bool {
 	return false
 }
 
+func (c *Client) GetBugStatus(ctx context.Context, item WorkItemRef) (statusKey, statusName string, err error) {
+	data, err := c.Get(ctx, GetRequest{WorkItemRef: item})
+	if err != nil {
+		return "", "", err
+	}
+	var result struct {
+		Attribute struct {
+			Status any `json:"work_item_status"`
+		} `json:"work_item_attribute"`
+		Fields []struct {
+			Key   string `json:"key"`
+			Value any    `json:"value"`
+		} `json:"work_item_fields"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&result); err != nil {
+		return "", "", fmt.Errorf("decode Meegle bug status: %w", err)
+	}
+	statusKey, statusName = bugStatus(result.Attribute.Status)
+	if statusKey == "" && statusName == "" {
+		for _, field := range result.Fields {
+			if field.Key == "work_item_status" {
+				statusKey, statusName = bugStatus(field.Value)
+				break
+			}
+		}
+	}
+	if statusKey == "" && statusName == "" {
+		return "", "", errors.New("Meegle work item has no status")
+	}
+	return statusKey, statusName, nil
+}
+
 type AuthStatus struct {
 	Authenticated bool   `json:"authenticated"`
 	Host          string `json:"host"`
@@ -235,8 +269,8 @@ func bugStatus(value any) (string, string) {
 		if labels, ok := field["key_label_value_list"].([]any); ok && len(labels) > 0 {
 			return bugStatus(labels[0])
 		}
-		if field["key"] != nil || field["label"] != nil {
-			return scalarText(field["key"]), scalarText(field["label"])
+		if field["key"] != nil || field["name"] != nil || field["label"] != nil {
+			return scalarText(field["key"]), cmp.Or(scalarText(field["name"]), scalarText(field["label"]))
 		}
 	}
 	status := scalarText(value)

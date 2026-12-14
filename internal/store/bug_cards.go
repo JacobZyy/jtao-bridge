@@ -248,6 +248,24 @@ func (s *Store) FinishBugResolution(ctx context.Context, card BugCard) error {
 		ColumnResolved, card.ExternalSyncStatus, card.ExternalSyncError, card.ResolutionReasonFinal, time.Now().UTC(), card.ID, SyncInProgress)
 }
 
+func (s *Store) MarkBugResolvedFromUpstream(ctx context.Context, id, note string) (bool, error) {
+	count, err := s.changedRows(ctx, `UPDATE bug_cards
+        SET column_status = ?, external_sync_status = ?, external_sync_error = '',
+            resolution_reason_final = CASE WHEN resolution_reason_final = '' THEN ? ELSE resolution_reason_final END,
+            updated_at = ?
+        WHERE id = ?`+mutableCardCondition, ColumnResolved, SyncSynced, note, time.Now().UTC(), id, ColumnResolved, SyncInProgress)
+	return count > 0, err
+}
+
+func (s *Store) ReopenBugFromUpstream(ctx context.Context, id string) (bool, error) {
+	count, err := s.changedRows(ctx, `UPDATE bug_cards
+        SET column_status = ?, boundary_verdict = ?, external_sync_status = ?, external_sync_error = '',
+            resolution_reason_final = '', updated_at = ?
+        WHERE id = ? AND column_status = ? AND external_sync_status <> ?`,
+		ColumnTriaging, BoundaryUnknown, SyncNotSynced, time.Now().UTC(), id, ColumnResolved, SyncInProgress)
+	return count > 0, err
+}
+
 func (s *Store) DeleteBugCard(ctx context.Context, id string) error {
 	return s.execExisting(ctx, `DELETE FROM bug_cards WHERE id = ?`, id)
 }

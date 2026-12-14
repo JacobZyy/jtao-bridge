@@ -39,6 +39,20 @@ func testProject(t *testing.T) config.BugProjectConfig {
 	}
 }
 
+func realPath(t *testing.T, path string) string {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func withTarget(raw, path string) string {
+	target, _ := json.Marshal(path)
+	return strings.TrimSuffix(raw, "}") + `,"targetWorkspaceRoot":` + string(target) + "}"
+}
+
 const frontendJSON = `{"verdict":"frontend_local","reason":"Button state discards the saved selection","summary":"Restore the selected option","evidenceRefs":["file:src/Button.tsx:2"],"handoffDraft":"","decisionQuestions":[],"contractFinding":"not_involved"}`
 const backendJSON = `{"verdict":"out_of_scope_backend","reason":"The API request agrees with the contract and its response is HTTP 502","summary":"Items endpoint returned HTTP 502","evidenceRefs":["file:src/api/items.ts:2"],"handoffDraft":"Inspect the items RPC behind GET /items and compare the failing response","decisionQuestions":[],"contractFinding":"frontend_complies"}`
 const humanJSON = `{"verdict":"needs_human","reason":"The API contract is unavailable","summary":"Need the expected response shape","evidenceRefs":[],"handoffDraft":"","decisionQuestions":["Which response schema applies to this request?"],"contractFinding":"uncertain"}`
@@ -63,9 +77,128 @@ func TestClassifierUsesManifestSignalsAndVerifiedSource(t *testing.T) {
 			}
 			return []byte(verifiedJSON), nil
 		})).Classify(t.Context(), project, report)
-		if got.Verdict != store.BoundaryFrontendLocal || !slices.Equal(got.EvidenceRefs, []string{"file:src/Button.tsx:2"}) {
+		if got.Verdict != store.BoundaryFrontendLocal || got.TargetWorkspaceRoot != realPath(t, project.WorkspaceRoot) ||
+			!slices.Equal(got.EvidenceRefs, []string{"file:src/Button.tsx:2"}) {
 			t.Fatalf("frontend verdict: %+v", got)
 		}
+	}
+}
+
+func TestClassifierFiltersCandidatesAndChoosesWorkingDirectory(t *testing.T) {
+	project := testProject(t)
+	project.Name, project.TargetBranch = "desktop", "release/desktop"
+	mobile := testProject(t).WorkspaceRoot
+	shared := testProject(t).WorkspaceRoot
+	alias := filepath.Join(t.TempDir(), "mobile")
+	if err := os.Symlink(mobile, alias); err != nil {
+		t.Fatal(err)
+	}
+	project.BoundRepos = []config.BoundRepo{
+		{Name: "duplicate", WorkspaceRoot: project.WorkspaceRoot},
+		{Name: "mobile", Branch: "release/mobile", WorkspaceRoot: alias},
+		{Name: "alias", WorkspaceRoot: mobile, RepoRole: config.RepoRoleFrontend},
+		{Name: "shared", WorkspaceRoot: shared, RepoRole: config.RepoRoleFullstack},
+		{Name: "api", WorkspaceRoot: t.TempDir(), RepoRole: config.RepoRoleBackend},
+		{Name: "unknown", WorkspaceRoot: t.TempDir(), RepoRole: "unknown"},
+		{Name: "missing", WorkspaceRoot: filepath.Join(mobile, "missing")},
+		{Name: "file", WorkspaceRoot: filepath.Join(mobile, "src/Button.tsx")},
+		{Name: "relative", WorkspaceRoot: "."},
+		{Name: "remote", RepoRole: config.RepoRoleFrontend},
+	}
+	want := []CandidateRepo{
+		{Name: "desktop", WorkspaceRoot: realPath(t, project.WorkspaceRoot), Branch: "release/desktop", RepoRole: config.RepoRoleFrontend},
+		{Name: "mobile", WorkspaceRoot: realPath(t, mobile), Branch: "release/mobile", RepoRole: config.RepoRoleFrontend},
+		{Name: "shared", WorkspaceRoot: realPath(t, shared), RepoRole: config.RepoRoleFullstack},
+	}
+	story := t.TempDir()
+	for _, tc := range []struct{ storyRoot, cd string }{
+		{story, story}, {"", want[0].WorkspaceRoot},
+		{filepath.Join(story, "missing"), want[0].WorkspaceRoot},
+		{filepath.Join(mobile, "src/Button.tsx"), want[0].WorkspaceRoot},
+	} {
+		project.StoryWorkspaceRoot = tc.storyRoot
+		got := New(verifyFunc(func(_ context.Context, root string, req VerificationRequest) ([]byte, error) {
+			if root != tc.cd || !slices.Equal(req.CandidateRepos, want) {
+				t.Fatalf("cd = %q, candidates = %+v, want %q and %+v", root, req.CandidateRepos, tc.cd, want)
+			}
+			return []byte(withTarget(frontendJSON, alias)), nil
+		})).Classify(t.Context(), project, Report{})
+		if got.Verdict != store.BoundaryFrontendLocal || got.TargetWorkspaceRoot != want[1].WorkspaceRoot {
+			t.Fatalf("selected repo = %+v", got)
+		}
+	}
+}
+
+func TestClassifierWithoutEligiblePrimary(t *testing.T) {
+	project := testProject(t)
+	project.RepoRole = config.RepoRoleBackend
+	frontend := testProject(t).WorkspaceRoot
+	project.BoundRepos = []config.BoundRepo{
+		{WorkspaceRoot: t.TempDir()}, {WorkspaceRoot: frontend, RepoRole: config.RepoRoleFrontend},
+	}
+	for _, primary := range []string{project.WorkspaceRoot, "", filepath.Join(frontend, "missing")} {
+		project.WorkspaceRoot = primary
+		got := New(verifyFunc(func(_ context.Context, root string, req VerificationRequest) ([]byte, error) {
+			if root != realPath(t, frontend) || len(req.CandidateRepos) != 1 || req.CandidateRepos[0].WorkspaceRoot != root {
+				t.Fatalf("unexpected fallback to %q with candidates %+v", root, req.CandidateRepos)
+			}
+			return []byte(withTarget(frontendJSON, "")), nil
+		})).Classify(t.Context(), project, Report{})
+		if got.Verdict != store.BoundaryFrontendLocal || got.TargetWorkspaceRoot != realPath(t, frontend) {
+			t.Fatalf("single bound candidate = %+v", got)
+		}
+	}
+	assertInconclusive(t, classifyJSON(t, project, Report{}, withTarget(frontendJSON, t.TempDir())))
+}
+
+func TestClassifierConfinesEvidenceToSelectedRepo(t *testing.T) {
+	project := testProject(t)
+	project.StoryWorkspaceRoot = t.TempDir()
+	second := testProject(t).WorkspaceRoot
+	backend := testProject(t).WorkspaceRoot
+	project.BoundRepos = []config.BoundRepo{
+		{WorkspaceRoot: second}, {WorkspaceRoot: backend, RepoRole: config.RepoRoleBackend},
+	}
+	if err := os.Rename(filepath.Join(second, "src/Button.tsx"), filepath.Join(second, "src/Panel.tsx")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(project.WorkspaceRoot, "src/Button.tsx"), filepath.Join(second, "src/Link.tsx")); err != nil {
+		t.Fatal(err)
+	}
+	panel := strings.Replace(frontendJSON, "Button.tsx", "Panel.tsx", 1)
+	got := classifyJSON(t, project, Report{}, withTarget(panel, second))
+	if got.Verdict != store.BoundaryFrontendLocal || got.TargetWorkspaceRoot != realPath(t, second) {
+		t.Fatalf("secondary source not verified: %+v", got)
+	}
+	got = classifyJSON(t, project, Report{}, withTarget(backendJSON, second))
+	if got.Verdict != store.BoundaryOutOfScopeBackend || got.TargetWorkspaceRoot != realPath(t, second) {
+		t.Fatalf("secondary API call not verified: %+v", got)
+	}
+	got = classifyJSON(t, project, Report{}, withTarget(humanJSON, ""))
+	if got.Verdict != store.BoundaryNeedsHuman || got.Reason != "The API contract is unavailable" || got.TargetWorkspaceRoot != "" {
+		t.Fatalf("lost decision questions for an ambiguous target: %+v", got)
+	}
+	for name, raw := range map[string]string{
+		"omitted": frontendJSON, "empty": withTarget(frontendJSON, ""),
+		"story":                      withTarget(frontendJSON, project.StoryWorkspaceRoot),
+		"unmapped":                   withTarget(frontendJSON, testProject(t).WorkspaceRoot),
+		"relative":                   withTarget(frontendJSON, "."),
+		"backend repo":               withTarget(frontendJSON, backend),
+		"primary only":               withTarget(frontendJSON, second),
+		"secondary only":             withTarget(panel, project.WorkspaceRoot),
+		"second citation in primary": withTarget(strings.Replace(panel, `Panel.tsx:2"`, `Panel.tsx:2","file:src/Button.tsx:2"`, 1), second),
+		"cross-repo symlink":         withTarget(strings.Replace(panel, "Panel.tsx", "Link.tsx", 1), second),
+		"outside ownership":          withTarget(strings.Replace(panel, "src/Panel.tsx", "src-other/Button.tsx", 1), second),
+		"API call without repo":      backendJSON,
+		"non-API handoff":            withTarget(strings.Replace(backendJSON, "src/api/items.ts", "src/Panel.tsx", 1), second),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := classifyJSON(t, project, Report{}, raw)
+			assertInconclusive(t, got)
+			if got.TargetWorkspaceRoot != "" {
+				t.Fatalf("unverified target survived: %+v", got)
+			}
+		})
 	}
 }
 
@@ -137,6 +270,9 @@ func TestClassifierRejectsMalformedOrAmbiguousVerification(t *testing.T) {
 		"trailing data":               frontendJSON + `{}`,
 		"unknown field":               strings.Replace(frontendJSON, `"reason":`, `"unexpected":true,"reason":`, 1),
 		"duplicate field":             strings.Replace(frontendJSON, `"reason":`, `"verdict":"needs_human","reason":`, 1),
+		"duplicate target":            withTarget(withTarget(frontendJSON, ""), project.WorkspaceRoot),
+		"null target":                 strings.Replace(frontendJSON, `"reason":`, `"targetWorkspaceRoot":null,"reason":`, 1),
+		"wrong target type":           strings.Replace(frontendJSON, `"reason":`, `"targetWorkspaceRoot":42,"reason":`, 1),
 		"missing field":               strings.Replace(frontendJSON, `"handoffDraft":"",`, "", 1),
 		"null field":                  strings.Replace(frontendJSON, `"handoffDraft":""`, `"handoffDraft":null`, 1),
 		"wrong field name":            strings.Replace(frontendJSON, "evidenceRefs", "EvidenceRefs", 1),
@@ -194,10 +330,12 @@ func TestCodexVerifierUsesReadOnlySchemaAndFinalMessage(t *testing.T) {
 			t.Fatal(err)
 		}
 		var fields struct {
-			AdditionalProperties bool     `json:"additionalProperties"`
-			Required             []string `json:"required"`
+			AdditionalProperties bool                             `json:"additionalProperties"`
+			Required             []string                         `json:"required"`
+			Properties           map[string]struct{ Type string } `json:"properties"`
 		}
-		if err := json.Unmarshal(schema, &fields); err != nil || fields.AdditionalProperties || len(fields.Required) != 7 {
+		if err := json.Unmarshal(schema, &fields); err != nil || fields.AdditionalProperties || len(fields.Required) != 8 ||
+			!slices.Contains(fields.Required, "targetWorkspaceRoot") || fields.Properties["targetWorkspaceRoot"].Type != "string" {
 			t.Fatalf("output schema: %s (%v)", schema, err)
 		}
 		if _, ok := ctx.Deadline(); !ok {
@@ -212,6 +350,83 @@ func TestCodexVerifierUsesReadOnlySchemaAndFinalMessage(t *testing.T) {
 	raw, err := verifier.Verify(t.Context(), project.WorkspaceRoot, VerificationRequest{Report: Report{Description: "Layout broken"}})
 	if err != nil || string(raw) != frontendJSON {
 		t.Fatalf("verification = %q, %v", raw, err)
+	}
+}
+
+func TestCodexVerifierPassesCandidateDirectoriesAndImageFiles(t *testing.T) {
+	project := testProject(t)
+	primary := realPath(t, project.WorkspaceRoot)
+	secondary := realPath(t, testProject(t).WorkspaceRoot)
+	project.BoundRepos = []config.BoundRepo{
+		{Name: "mobile", WorkspaceRoot: secondary, Branch: "release/mobile"},
+		{WorkspaceRoot: secondary}, {WorkspaceRoot: t.TempDir(), RepoRole: config.RepoRoleBackend},
+	}
+	dir := t.TempDir()
+	one, two := filepath.Join(dir, "one shot.png"), filepath.Join(dir, "two.jpg")
+	for _, path := range []string{one, two} {
+		if err := os.WriteFile(path, []byte("example"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(project.WorkspaceRoot)
+	relative, err := filepath.Rel(project.WorkspaceRoot, two)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := Report{
+		Title: "[mobile] Missing selection", Description: "See ![shot](data:image/png;base64,c2hvdA==)",
+		ExtraContext: "Pasted data:image/png;charset=utf-8;base64,YWJj\neHl6",
+		ImagePaths:   []string{one, filepath.Join(dir, "missing.png"), dir, relative},
+	}
+	story := t.TempDir()
+	for _, tc := range []struct {
+		name, storyRoot, cd string
+		addDirs             []string
+	}{
+		{"story", story, story, []string{primary, secondary}},
+		{"fallback", "", primary, []string{secondary}},
+		{"same as repo", project.WorkspaceRoot, project.WorkspaceRoot, []string{secondary}},
+		{"relative working directory", ".", ".", []string{secondary}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			project.StoryWorkspaceRoot = tc.storyRoot
+			verifier := NewCodexVerifier("", runFunc(func(_ context.Context, bin string, args ...string) ([]byte, []byte, error) {
+				if bin != "codex" || !slices.Equal(args[:7], []string{"--ask-for-approval", "never", "exec", "--sandbox", "read-only", "--cd", tc.cd}) {
+					t.Fatalf("unexpected command: %s %q", bin, args)
+				}
+				var dirs, images []string
+				for i, arg := range args {
+					switch arg {
+					case "--add-dir":
+						dirs = append(dirs, args[i+1])
+					case "-i":
+						images = append(images, args[i+1])
+					}
+				}
+				if !slices.Equal(dirs, tc.addDirs) || len(images) != 2 || images[0] != one ||
+					!filepath.IsAbs(images[1]) || realPath(t, images[1]) != realPath(t, two) ||
+					slices.Contains(args, "--skip-git-repo-check") != (tc.cd == story) || args[len(args)-2] != "--" {
+					t.Fatalf("unexpected repository or image flags: %q", args)
+				}
+				prompt := args[len(args)-1]
+				for _, want := range []string{"STORY_REPOS.md", "module prefix", "targetWorkspaceRoot", `"candidateRepos"`, secondary, "release/mobile", report.Title} {
+					if !strings.Contains(prompt, want) {
+						t.Fatalf("prompt missing %q: %s", want, prompt)
+					}
+				}
+				for _, unwanted := range []string{"base64", "ZXhhbXBsZQ==", "c2hvdA==", "YWJj", "eHl6", "imagePaths", dir} {
+					if strings.Contains(prompt, unwanted) {
+						t.Fatalf("image data or paths leaked into the prompt: %q", unwanted)
+					}
+				}
+				out := args[slices.Index(args, "--output-last-message")+1]
+				return nil, nil, os.WriteFile(out, []byte(withTarget(frontendJSON, secondary)), 0o600)
+			}))
+			got := New(verifier).Classify(t.Context(), project, report)
+			if got.Verdict != store.BoundaryFrontendLocal || got.TargetWorkspaceRoot != secondary {
+				t.Fatalf("verified result: %+v", got)
+			}
+		})
 	}
 }
 

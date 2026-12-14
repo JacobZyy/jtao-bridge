@@ -96,6 +96,13 @@ func (c *Client) CommentList(ctx context.Context, item WorkItemRef) (json.RawMes
 	return c.call(ctx, "comment", "list", item)
 }
 
+// DownloadAttachment lets the CLI handle the signed download and write destPath.
+func (c *Client) DownloadAttachment(ctx context.Context, projectKey, workItemID, fileURL, destPath string) error {
+	_, err := c.run(ctx, "attachment", "+download", fileURL,
+		"--project-key", projectKey, "--work-item-id", workItemID, "--output", destPath, "--overwrite")
+	return err
+}
+
 func (c *Client) MetaFields(ctx context.Context, req MetaFieldsRequest) (json.RawMessage, error) {
 	return c.call(ctx, "workitem", "meta-fields", req)
 }
@@ -268,15 +275,22 @@ func (c *Client) Update(ctx context.Context, approval *gateway.HumanApprovalToke
 	return err
 }
 
-// Local commands such as auth status and url decode return unwrapped JSON.
-func (c *Client) localJSON(ctx context.Context, result any, resource, operation string, flags ...string) error {
-	args := append([]string{resource, operation}, flags...)
-	stdout, stderr, err := c.runner.Run(ctx, c.binary, append(args, "--format", "json")...)
+func (c *Client) run(ctx context.Context, resource, operation string, args ...string) ([]byte, error) {
+	stdout, stderr, err := c.runner.Run(ctx, c.binary, append([]string{resource, operation}, args...)...)
 	if err != nil {
 		if detail := strings.TrimSpace(string(stderr)); detail != "" {
 			err = fmt.Errorf("%w: %s", err, detail)
 		}
-		return fmt.Errorf("meegle %s %s: %w", resource, operation, err)
+		return nil, fmt.Errorf("meegle %s %s: %w", resource, operation, err)
+	}
+	return stdout, nil
+}
+
+// Local commands such as auth status and url decode return unwrapped JSON.
+func (c *Client) localJSON(ctx context.Context, result any, resource, operation string, flags ...string) error {
+	stdout, err := c.run(ctx, resource, operation, append(flags, "--format", "json")...)
+	if err != nil {
+		return err
 	}
 	if err := json.Unmarshal(stdout, result); err != nil {
 		return fmt.Errorf("decode Meegle %s %s: %w", resource, operation, err)

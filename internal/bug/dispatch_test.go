@@ -3,6 +3,8 @@ package bug
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -45,11 +47,15 @@ func TestDispatchVerifiesWorkspaceOverrideBeforeCreatingWork(t *testing.T) {
 	override.TargetBranch = "release/v2"
 	cfg.Projects = append(cfg.Projects, override)
 	engine.currentConfig = func() config.Config { return cfg }
+	canonical, err := filepath.EvalSymlinks(override.WorkspaceRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
 	got, err := engine.DispatchFix(t.Context(), DispatchRequest{
 		BugID: card.ID, WorkspaceRoot: override.WorkspaceRoot, DeliveryMode: config.DeliveryModeBranchRelease,
 		ObjectiveOverride: "Check the keyboard flow",
 	})
-	if err != nil || got.ColumnStatus != store.ColumnFixing || got.WorkspaceRoot != override.WorkspaceRoot {
+	if err != nil || got.ColumnStatus != store.ColumnFixing || got.WorkspaceRoot != canonical {
 		t.Fatalf("dispatch override = %+v, %v", got, err)
 	}
 	waitForSolo(t, engine, card.ID)
@@ -65,6 +71,156 @@ func TestDispatchRequiresLocalMappingForStory(t *testing.T) {
 	}
 	if _, err := engine.DispatchFix(t.Context(), DispatchRequest{BugID: card.ID}); !errors.Is(err, ErrUnsafeDispatch) {
 		t.Fatalf("dispatch without a local mapping = %v, want %v", err, ErrUnsafeDispatch)
+	}
+}
+
+func TestDispatchUsesMatchedRepoForCreationLinkAndSolo(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		auto, override, alias bool
+		projectRole, repoRole config.RepoRole
+		branch                string
+	}{
+		{name: "stored target", projectRole: config.RepoRoleFrontend, branch: "release/mobile"},
+		{name: "equivalent override", alias: true, projectRole: config.RepoRoleFullstack},
+		{name: "explicit frontend on backend project", projectRole: config.RepoRoleBackend, repoRole: config.RepoRoleFrontend, branch: "web"},
+		{name: "switch to bound repo", override: true, projectRole: config.RepoRoleFrontend, repoRole: config.RepoRoleFullstack, branch: "mobile"},
+		{name: "auto without primary", auto: true, projectRole: config.RepoRoleFrontend, branch: "release/mobile"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			alias := filepath.Join(t.TempDir(), "mobile")
+			if err := os.Symlink(root, alias); err != nil {
+				t.Fatal(err)
+			}
+			var created jtaocli.CreateRequest
+			var soloWorkspace, soloID, baseRef string
+			worker := workStub{
+				create: func(_ context.Context, req jtaocli.CreateRequest) (jtaocli.WorkItem, error) {
+					created = req
+					return jtaocli.WorkItem{ID: req.ID, Title: req.Title}, nil
+				},
+				run: func(_ context.Context, workspace, id string, opts jtaocli.SoloOptions) (jtaocli.SoloResult, error) {
+					soloWorkspace, soloID, baseRef = workspace, id, opts.BaseRef
+					var result jtaocli.SoloResult
+					result.Run.Status = jtaocli.WorkDone
+					return result, nil
+				},
+			}
+			classified := 0
+			engine, cfg := engineFixture(t, tc.auto, classifyFunc(func(_ context.Context, p config.BugProjectConfig, report boundary.Report) boundary.Result {
+				classified++
+				if tc.override && (p.WorkspaceRoot != root || p.TargetBranch != tc.branch || p.RepoRole != tc.repoRole ||
+					len(p.BoundRepos) != 0 || len(report.ImagePaths) != 1) {
+					t.Fatalf("override was not verified in isolation with attachments: %+v, %+v", p, report)
+				}
+				finding := frontendFinding()
+				finding.TargetWorkspaceRoot = root
+				finding.EvidenceRefs = []string{"file:src/Mobile.tsx:8"}
+				return finding
+			}), worker)
+			project := &cfg.Projects[0]
+			project.RepoRole, project.TargetBranch = tc.projectRole, "desktop"
+			project.BoundRepos = []config.BoundRepo{{Name: "mobile", WorkspaceRoot: alias, Branch: tc.branch, RepoRole: tc.repoRole}}
+			if tc.auto {
+				project.WorkspaceRoot = ""
+				if handled, err := engine.HandleInbound(t.Context(), groupMessage("om_mobile", "Bug: mobile selector is broken")); !handled || err != nil {
+					t.Fatalf("automatic dispatch = %t, %v", handled, err)
+				}
+			} else {
+				card := addCard(t, engine, cfg, store.ColumnTriaging)
+				req := DispatchRequest{BugID: card.ID}
+				if tc.override || tc.alias {
+					req.WorkspaceRoot = alias
+				}
+				if tc.override {
+					card.MeegleWorkItemID, card.Description = "42", "![shot](https://img.test/a.jpg)"
+					engine.CacheDir = t.TempDir()
+					engine.Downloader = downloadFunc(func(_, _, _, path string) error {
+						return os.WriteFile(path, []byte("screenshot"), 0o600)
+					})
+				} else {
+					card.WorkspaceRoot = root
+				}
+				if err := engine.db.UpdateBugCard(t.Context(), card); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := engine.DispatchFix(t.Context(), req); err != nil {
+					t.Fatal(err)
+				}
+			}
+			engine.WaitForRuns()
+			card := onlyCard(t, engine)
+			links, err := engine.db.ListBugWorkItemLinks(t.Context(), card.ID)
+			if err != nil || card.ColumnStatus != store.ColumnFixing || card.WorkspaceRoot != root ||
+				len(links) != 1 || links[0].WorkspacePath != root || links[0].WorkItemID != created.ID ||
+				created.Workspace != root || soloWorkspace != root || soloID != created.ID || baseRef != tc.branch {
+				t.Fatalf("card = %+v, links = %+v (%v), create = %+v, Solo = %q %q %q", card, links, err, created, soloWorkspace, soloID, baseRef)
+			}
+			if tc.auto || tc.override {
+				if classified != 1 || !strings.Contains(created.Objective, "file:src/Mobile.tsx:8") {
+					t.Fatalf("expected fresh evidence from the target: %d calls, %s", classified, created.Objective)
+				}
+			} else if classified != 0 {
+				t.Fatalf("reclassified an unchanged target %d times", classified)
+			}
+		})
+	}
+}
+
+func TestDispatchRejectsUnsafeRepoBeforeVerification(t *testing.T) {
+	engine, cfg := engineFixture(t, false, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
+		t.Fatal("classified an ineligible target")
+		return boundary.Result{}
+	}), nil)
+	card := addCard(t, engine, cfg, store.ColumnTriaging)
+	project := &cfg.Projects[0]
+	project.StoryWorkspaceRoot = t.TempDir()
+	backend, unknown, missing := t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "missing")
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "unmapped")
+	if err := os.Symlink(t.TempDir(), link); err != nil {
+		t.Fatal(err)
+	}
+	project.BoundRepos = []config.BoundRepo{
+		{WorkspaceRoot: backend, RepoRole: config.RepoRoleBackend}, {WorkspaceRoot: unknown, RepoRole: "other"},
+		{WorkspaceRoot: missing}, {WorkspaceRoot: file}, {WorkspaceRoot: "."},
+	}
+	for _, path := range []string{backend, unknown, missing, file, ".", link, project.StoryWorkspaceRoot, t.TempDir()} {
+		if _, err := engine.DispatchFix(t.Context(), DispatchRequest{BugID: card.ID, WorkspaceRoot: path}); !errors.Is(err, ErrUnsafeDispatch) {
+			t.Fatalf("override %q = %v", path, err)
+		}
+		card.WorkspaceRoot = path
+		if err := engine.db.UpdateBugCard(t.Context(), card); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := engine.DispatchFix(t.Context(), DispatchRequest{BugID: card.ID}); !errors.Is(err, ErrUnsafeDispatch) {
+			t.Fatalf("stored target %q = %v", path, err)
+		}
+	}
+}
+
+func TestDispatchOverrideCannotRedirectVerifiedFix(t *testing.T) {
+	engine, cfg := engineFixture(t, false, nil, nil)
+	card := addCard(t, engine, cfg, store.ColumnTriaging)
+	target := t.TempDir()
+	cfg.Projects[0].BoundRepos = []config.BoundRepo{{WorkspaceRoot: target}}
+	engine.classifier = classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
+		result := frontendFinding()
+		result.TargetWorkspaceRoot = card.WorkspaceRoot
+		return result
+	})
+	if _, err := engine.DispatchFix(t.Context(), DispatchRequest{BugID: card.ID, WorkspaceRoot: target}); !errors.Is(err, ErrUnsafeDispatch) {
+		t.Fatalf("mismatched verification = %v", err)
+	}
+	if got := onlyCard(t, engine); got.WorkspaceRoot != card.WorkspaceRoot || got.ColumnStatus != card.ColumnStatus {
+		t.Fatalf("redirect changed the card: %+v", got)
 	}
 }
 

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"hash/maphash"
 	"log/slog"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -50,6 +49,8 @@ type Engine struct {
 	currentConfig func() config.Config
 	BindStory     StoryAutoBinder
 	Meegle        MeegleProgress
+	Downloader    AttachmentDownloader
+	CacheDir      string
 	classifier    BoundaryClassifier
 	work          WorkItems
 	lockSeed      maphash.Seed
@@ -138,10 +139,24 @@ func (e *Engine) Triage(ctx context.Context, req TriageRequest) (store.BugCard, 
 	return e.triage(ctx, card, project, report, cfg.AutoDispatchFix)
 }
 
+func (e *Engine) classify(ctx context.Context, card store.BugCard, project config.BugProjectConfig, report boundary.Report) boundary.Result {
+	if card.MeegleWorkItemID != "" {
+		description := meegle.ParseDescription(card.Description)
+		if len(description.ImageURLs) > 0 {
+			// Keep signed image URLs out of the prompt and bound the total wait for attachments.
+			report.Description = description.Text
+			downloadCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			report.ImagePaths = DownloadTriageImages(downloadCtx, e.Downloader, e.CacheDir, card, description.ImageURLs)
+			cancel()
+		}
+	}
+	return e.classifier.Classify(ctx, project, report)
+}
+
 func (e *Engine) triage(ctx context.Context, card store.BugCard, project config.BugProjectConfig, report boundary.Report, autoDispatch bool) (store.BugCard, error) {
-	result := e.classifier.Classify(ctx, project, report)
+	result := e.classify(ctx, card, project, report)
 	updated := applyTriage(card, project, result)
-	if project.WorkspaceRoot == card.WorkspaceRoot && card.BoundaryVerdict == store.BoundaryFrontendLocal &&
+	if sameWorkspace(updated.WorkspaceRoot, card.WorkspaceRoot) && card.BoundaryVerdict == store.BoundaryFrontendLocal &&
 		updated.BoundaryVerdict == store.BoundaryFrontendLocal {
 		switch card.ColumnStatus {
 		case store.ColumnFixing, store.ColumnPendingVerify:
@@ -181,8 +196,12 @@ func applyTriage(card store.BugCard, project config.BugProjectConfig, result bou
 	card.DecisionQuestions = result.DecisionQuestions
 	card.VerifyGuide = ""
 	card.ResolutionReasonDraft = ""
-	if project.WorkspaceRoot != "" {
+	if result.TargetWorkspaceRoot != "" {
+		card.WorkspaceRoot = result.TargetWorkspaceRoot
+	} else if project.WorkspaceRoot != "" {
 		card.WorkspaceRoot = project.WorkspaceRoot
+	}
+	if project.MeegleProjectKey != "" {
 		card.MeegleProjectKey = project.MeegleProjectKey
 	}
 	switch result.Verdict {
@@ -317,14 +336,24 @@ func inboundProject(projects []config.BugProjectConfig, event gateway.InboundEve
 	return config.BugProjectConfig{}
 }
 
+func sameWorkspace(a, b string) bool {
+	if a == b {
+		return true
+	}
+	root := boundary.CanonicalWorkspace(a)
+	return root != "" && root == boundary.CanonicalWorkspace(b)
+}
+
 func mappedProject(projects []config.BugProjectConfig, card store.BugCard, workspace string) (config.BugProjectConfig, bool) {
 	var matched config.BugProjectConfig
 	for _, project := range projects {
-		if !project.Enabled || (workspace != "" && filepath.Clean(project.WorkspaceRoot) != filepath.Clean(workspace)) {
+		if !project.Enabled || (card.MeegleProjectKey != "" && project.MeegleProjectKey != card.MeegleProjectKey) {
 			continue
 		}
-		if card.MeegleProjectKey != "" && project.MeegleProjectKey != card.MeegleProjectKey {
-			continue
+		if workspace != "" && workspace != project.WorkspaceRoot {
+			if _, ok := boundary.MappedRepo(project, workspace); !ok {
+				continue
+			}
 		}
 		if card.MeegleProjectKey == "" && workspace == "" && card.SourceType == store.SourceLarkIM && !slices.Contains(project.FeishuChatIDs, card.SourceChatID) {
 			continue

@@ -37,18 +37,8 @@ func EnsureStoryWorkspace(baseDir string, project config.ProjectMapping) (string
 
 	stories := filepath.Join(baseDir, "stories")
 	root := filepath.Join(stories, prefix+unsafeWorkspaceID.ReplaceAllString(id, "_"))
-	for _, dir := range []string{stories, root} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return "", err
-		}
-		// MkdirAll also succeeds for a symlink to a directory.
-		info, err := os.Lstat(dir)
-		if err != nil {
-			return "", err
-		}
-		if !info.IsDir() {
-			return "", fmt.Errorf("expected a plain directory at %q", dir)
-		}
+	if err := ensurePlainDirs(stories, root); err != nil {
+		return "", err
 	}
 	if _, err := os.Lstat(filepath.Join(root, ".git")); err == nil {
 		return "", fmt.Errorf("story workspace %q is a Git repository", root)
@@ -59,6 +49,23 @@ func EnsureStoryWorkspace(baseDir string, project config.ProjectMapping) (string
 		return "", err
 	}
 	return root, nil
+}
+
+func ensurePlainDirs(dirs ...string) error {
+	for _, dir := range dirs {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		// MkdirAll also succeeds for a symlink to a directory.
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("expected a plain directory at %q", dir)
+		}
+	}
+	return nil
 }
 
 func storyManifest(project config.ProjectMapping) []byte {

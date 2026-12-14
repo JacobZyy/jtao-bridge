@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -41,18 +40,27 @@ func (e *Engine) DispatchFix(ctx context.Context, req DispatchRequest) (store.Bu
 	}
 	workspace := card.WorkspaceRoot
 	if req.WorkspaceRoot != "" {
-		if !filepath.IsAbs(req.WorkspaceRoot) {
-			return card, ErrUnsafeDispatch
-		}
 		workspace = req.WorkspaceRoot
 	}
 	project, ok := mappedProject(e.currentConfig().Projects, card, workspace)
-	if !ok {
+	if !ok || workspace == "" {
 		return card, ErrUnsafeDispatch
 	}
-	if filepath.Clean(project.WorkspaceRoot) != filepath.Clean(card.WorkspaceRoot) {
-		result := e.classifier.Classify(ctx, project, boundary.Report{Title: card.Title, Description: card.Description})
-		card = applyTriage(card, project, result)
+	if !sameWorkspace(workspace, card.WorkspaceRoot) {
+		repo, ok := boundary.MappedRepo(project, workspace)
+		if !ok {
+			return card, ErrUnsafeDispatch
+		}
+		// A workspace override must earn its own evidence. Limit verification
+		// to that repository so another candidate cannot redirect the fix.
+		target := project
+		target.Name, target.WorkspaceRoot = repo.Name, repo.WorkspaceRoot
+		target.TargetBranch, target.RepoRole, target.BoundRepos = repo.Branch, repo.RepoRole, nil
+		result := e.classify(ctx, card, target, boundary.Report{Title: card.Title, Description: card.Description})
+		if result.TargetWorkspaceRoot != "" && !sameWorkspace(result.TargetWorkspaceRoot, repo.WorkspaceRoot) {
+			return card, ErrUnsafeDispatch
+		}
+		card = applyTriage(card, target, result)
 		if err := e.updateMutableCard(ctx, card); err != nil {
 			return card, err
 		}
@@ -61,9 +69,8 @@ func (e *Engine) DispatchFix(ctx context.Context, req DispatchRequest) (store.Bu
 }
 
 func (e *Engine) dispatch(ctx context.Context, card store.BugCard, project config.BugProjectConfig, req DispatchRequest) (store.BugCard, error) {
-	if card.BoundaryVerdict != store.BoundaryFrontendLocal || len(card.EvidenceRefs) == 0 ||
-		(project.RepoRole != config.RepoRoleFrontend && project.RepoRole != config.RepoRoleFullstack) ||
-		!filepath.IsAbs(project.WorkspaceRoot) || filepath.Clean(card.WorkspaceRoot) != filepath.Clean(project.WorkspaceRoot) {
+	repo, ok := boundary.MappedRepo(project, card.WorkspaceRoot)
+	if !ok || card.BoundaryVerdict != store.BoundaryFrontendLocal || len(card.EvidenceRefs) == 0 {
 		return card, ErrUnsafeDispatch
 	}
 	mode := req.DeliveryMode
@@ -93,7 +100,7 @@ func (e *Engine) dispatch(ctx context.Context, card store.BugCard, project confi
 
 	digest := sha256.Sum256([]byte(card.ID))
 	create := jtaocli.CreateRequest{
-		Workspace: project.WorkspaceRoot, ID: fmt.Sprintf("fix-%x-%d", digest[:12], len(links)+1),
+		Workspace: repo.WorkspaceRoot, ID: fmt.Sprintf("fix-%x-%d", digest[:12], len(links)+1),
 		Title: card.Title, Objective: fixObjective(card, project, mode, req.ObjectiveOverride),
 	}
 	item, err := e.createWorkItem(ctx, create)
@@ -106,7 +113,7 @@ func (e *Engine) dispatch(ctx context.Context, card store.BugCard, project confi
 		return failed, err
 	}
 	link := store.BugWorkItemLink{
-		BugID: card.ID, WorkspacePath: project.WorkspaceRoot, WorkItemID: item.ID, Title: item.Title, State: "running",
+		BugID: card.ID, WorkspacePath: repo.WorkspaceRoot, WorkItemID: item.ID, Title: item.Title, State: "running",
 	}
 	if err := e.db.StartBugFix(ctx, link); err != nil {
 		return card, fmt.Errorf("link jtao work item %q before launch: %w", item.ID, err)
@@ -115,7 +122,7 @@ func (e *Engine) dispatch(ctx context.Context, card store.BugCard, project confi
 	e.runs.Add(1)
 	go func() {
 		defer e.runs.Done()
-		e.runSolo(link, jtaocli.SoloOptions{BaseRef: project.TargetBranch, DeliveryMode: mode})
+		e.runSolo(link, jtaocli.SoloOptions{BaseRef: repo.Branch, DeliveryMode: mode})
 	}()
 	// Launch Solo independently of Meegle availability.
 	e.syncInProgress(ctx, card)

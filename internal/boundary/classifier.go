@@ -18,20 +18,23 @@ type Report struct {
 	Description    string   `json:"description"`
 	ExtraContext   string   `json:"extraContext"`
 	AttachmentText []string `json:"attachmentText,omitempty"`
+	ImagePaths     []string `json:"imagePaths,omitempty"`
 	Logs           []string `json:"logs,omitempty"`
 }
 
 type Result struct {
-	Verdict           store.BoundaryVerdict `json:"verdict"`
-	Reason            string                `json:"reason"`
-	Summary           string                `json:"summary"`
-	EvidenceRefs      []string              `json:"evidenceRefs"`
-	HandoffDraft      string                `json:"handoffDraft"`
-	DecisionQuestions []string              `json:"decisionQuestions"`
+	Verdict             store.BoundaryVerdict `json:"verdict"`
+	Reason              string                `json:"reason"`
+	Summary             string                `json:"summary"`
+	TargetWorkspaceRoot string                `json:"targetWorkspaceRoot,omitempty"`
+	EvidenceRefs        []string              `json:"evidenceRefs"`
+	HandoffDraft        string                `json:"handoffDraft"`
+	DecisionQuestions   []string              `json:"decisionQuestions"`
 }
 
 type VerificationRequest struct {
 	RepoRole        config.RepoRole `json:"repoRole"`
+	CandidateRepos  []CandidateRepo `json:"candidateRepos,omitempty"`
 	OwnedPaths      []string        `json:"ownedPaths"`
 	APIClientPaths  []string        `json:"apiClientPaths"`
 	MeegleRoleHints []string        `json:"meegleRoleHints"`
@@ -55,23 +58,19 @@ func New(verifier Verifier) *Classifier {
 }
 
 func (c *Classifier) Classify(ctx context.Context, project config.BugProjectConfig, report Report) Result {
-	if !filepath.IsAbs(project.WorkspaceRoot) || (project.RepoRole != config.RepoRoleFrontend && project.RepoRole != config.RepoRoleFullstack) {
+	candidates := localCandidates(project)
+	if len(candidates) == 0 {
 		return needsHuman("No frontend workspace is mapped to this report.", "Which frontend workspace owns the affected behavior?")
 	}
-	rootPath, err := filepath.EvalSymlinks(project.WorkspaceRoot)
-	if err != nil {
-		return needsHuman("The mapped workspace is unavailable.", "Can you confirm the workspace path?")
+	cdRoot := candidates[0].WorkspaceRoot
+	if info, err := os.Stat(project.StoryWorkspaceRoot); err == nil && info.IsDir() {
+		cdRoot = project.StoryWorkspaceRoot
 	}
-	root, err := os.OpenRoot(rootPath)
-	if err != nil {
-		return needsHuman("The mapped workspace could not be opened.", "Can you confirm the workspace is readable?")
-	}
-	defer root.Close()
 
 	signals := ExtractSignals(report)
-	raw, err := c.verifier.Verify(ctx, rootPath, VerificationRequest{
+	raw, err := c.verifier.Verify(ctx, cdRoot, VerificationRequest{
 		RepoRole: project.RepoRole, OwnedPaths: project.OwnedPaths, APIClientPaths: project.APIClientPaths,
-		MeegleRoleHints: project.MeegleRoleHints, Signals: signals, Report: report,
+		CandidateRepos: candidates, MeegleRoleHints: project.MeegleRoleHints, Signals: signals, Report: report,
 	})
 	if err != nil {
 		return inconclusive(signals, "Read-only code verification failed. "+err.Error())
@@ -80,6 +79,22 @@ func (c *Classifier) Classify(ctx context.Context, project config.BugProjectConf
 	if err != nil {
 		return inconclusive(signals, "Read-only code verification returned invalid evidence. "+err.Error())
 	}
+	if result.TargetWorkspaceRoot == "" && len(candidates) == 1 {
+		result.TargetWorkspaceRoot = candidates[0].WorkspaceRoot
+	}
+	if result.TargetWorkspaceRoot == "" && result.Verdict == store.BoundaryNeedsHuman && len(result.EvidenceRefs) == 0 {
+		return result.Result
+	}
+	selected, ok := matchCandidate(candidates, result.TargetWorkspaceRoot)
+	if !ok {
+		return needsHuman("The finding did not identify a mapped frontend repository.", "Which candidate repository owns the affected behavior?")
+	}
+	result.TargetWorkspaceRoot = selected.WorkspaceRoot
+	root, err := os.OpenRoot(selected.WorkspaceRoot)
+	if err != nil {
+		return needsHuman("The selected workspace could not be opened.", "Can you confirm the workspace is readable?")
+	}
+	defer root.Close()
 	paths := project.OwnedPaths
 	if result.Verdict == store.BoundaryOutOfScopeBackend {
 		paths = project.APIClientPaths

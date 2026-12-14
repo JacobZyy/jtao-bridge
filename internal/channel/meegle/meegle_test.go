@@ -58,6 +58,39 @@ func TestReadCommands(t *testing.T) {
 	}
 }
 
+func TestDownloadAttachment(t *testing.T) {
+	const fileURL = "https://images.example.org/shot.png?x=1&y=2"
+	const dest = "cache path/img-0.png"
+	ctx := t.Context()
+	calls := 0
+	client := New("", runnerFunc(func(got context.Context, binary string, args ...string) ([]byte, []byte, error) {
+		calls++
+		want := []string{"attachment", "+download", fileURL, "--project-key", "proj",
+			"--work-item-id", "9007199254740993", "--output", dest, "--overwrite"}
+		if got != ctx || binary != "meegle" || !slices.Equal(args, want) {
+			t.Fatalf("unexpected download command: %q %q", binary, args)
+		}
+		return []byte("download complete"), nil, nil
+	}))
+	if err := client.DownloadAttachment(ctx, "proj", "9007199254740993", fileURL, dest); err != nil || calls != 1 {
+		t.Fatalf("download calls = %d, err = %v", calls, err)
+	}
+}
+
+func TestDownloadAttachmentError(t *testing.T) {
+	failure := errors.New("exit status 1")
+	client := New("custom-meegle", runnerFunc(func(_ context.Context, binary string, _ ...string) ([]byte, []byte, error) {
+		if binary != "custom-meegle" {
+			t.Fatalf("wrong binary: %q", binary)
+		}
+		return nil, []byte("access denied\n"), failure
+	}))
+	err := client.DownloadAttachment(t.Context(), "proj", "42", "https://images.example.org/shot", "out.png")
+	if !errors.Is(err, failure) || !strings.Contains(err.Error(), "access denied") {
+		t.Fatalf("download error = %v", err)
+	}
+}
+
 func TestGetBugStatus(t *testing.T) {
 	const params = `{"project_key":"proj","work_item_id":"9007199254740993"}`
 	item := WorkItemRef{ProjectKey: "proj", WorkItemID: "9007199254740993"}

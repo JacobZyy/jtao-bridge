@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -60,11 +61,17 @@ func Open(ctx context.Context) (*Bridge, error) {
 	} else if err != nil {
 		return nil, err
 	}
-	db, err := store.Open(ctx, "")
+	dbPath, err := config.DBPath()
 	if err != nil {
 		return nil, err
 	}
-	return newBridge(ctx, db, cfg), nil
+	db, err := store.Open(ctx, dbPath)
+	if err != nil {
+		return nil, err
+	}
+	b := newBridge(ctx, db, cfg)
+	b.engine.CacheDir = filepath.Join(filepath.Dir(dbPath), "cache")
+	return b, nil
 }
 
 func newBridge(ctx context.Context, db *store.Store, cfg config.Config) *Bridge {
@@ -77,6 +84,7 @@ func newBridge(ctx context.Context, db *store.Store, cfg config.Config) *Bridge 
 	b.engine = bug.New(ctx, db, b.currentConfig, nil, nil)
 	b.engine.BindStory = b.autoBindStory
 	b.engine.Meegle = b.meegle
+	b.engine.Downloader = b.meegle
 	return b
 }
 

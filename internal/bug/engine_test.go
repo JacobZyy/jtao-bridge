@@ -3,6 +3,7 @@ package bug
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/JacobZyy/jtao-bridge/internal/boundary"
+	"github.com/JacobZyy/jtao-bridge/internal/channel/meegle"
 	"github.com/JacobZyy/jtao-bridge/internal/config"
 	"github.com/JacobZyy/jtao-bridge/internal/gateway"
 	"github.com/JacobZyy/jtao-bridge/internal/jtaocli"
@@ -202,6 +204,124 @@ func TestTriageRoutesBackendAndUncertaintyWithoutDispatch(t *testing.T) {
 			}
 			if _, err := engine.DispatchFix(t.Context(), DispatchRequest{BugID: card.ID}); !errors.Is(err, ErrUnsafeDispatch) {
 				t.Fatalf("unsafe dispatch = %v", err)
+			}
+		})
+	}
+}
+
+func TestMeegleTriageDownloadsImagesAndPersistsMatchedRepo(t *testing.T) {
+	const description = `Open the panel
+![before](https://img.test/before.jpg)
+<img src="https://img.test/fail.png">
+![after](https://img.test/after.png?sig=secret)
+![duplicate](https://img.test/before.jpg)
+![detail](https://img.test/detail.webp)
+![overflow](https://img.test/extra.png)`
+	cache := t.TempDir()
+	mobile, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := mobile
+	var reports []boundary.Report
+	engine, cfg := engineFixture(t, false, classifyFunc(func(_ context.Context, project config.BugProjectConfig, report boundary.Report) boundary.Result {
+		if project.ID != "web" || len(project.BoundRepos) != 1 || project.BoundRepos[0].WorkspaceRoot != mobile {
+			t.Fatalf("lost project mapping: %+v", project)
+		}
+		reports = append(reports, report)
+		result := frontendFinding()
+		result.TargetWorkspaceRoot = target
+		return result
+	}), nil)
+	project := &cfg.Projects[0]
+	project.BoundRepos = []config.BoundRepo{{Name: "mobile", WorkspaceRoot: mobile}}
+	engine.CacheDir = cache
+	var downloads []string
+	engine.Downloader = downloadFunc(func(key, id, url, dest string) error {
+		if key != project.MeegleProjectKey || id != "42" {
+			t.Fatalf("attachment requested for %q/%q", key, id)
+		}
+		downloads = append(downloads, url)
+		if strings.Contains(url, "fail.png") {
+			return errors.New("attachment unavailable")
+		}
+		return os.WriteFile(dest, []byte("screenshot"), 0o600)
+	})
+	source := &syncSource{items: map[string][]meegle.Bug{project.MeegleProjectKey: {
+		{ID: "42", Title: "[mobile] Panel broken", Description: description},
+	}}}
+	summary, err := engine.SyncMeegle(t.Context(), SyncRequest{}, source)
+	if err != nil || summary.Created != 1 || len(reports) != 1 {
+		t.Fatalf("initial sync = %+v, %v, reports = %d", summary, err, len(reports))
+	}
+	card := onlyCard(t, engine)
+	if card.WorkspaceRoot != mobile || card.Description != description || card.BoundaryVerdict != store.BoundaryFrontendLocal {
+		t.Fatalf("stored card = %+v", card)
+	}
+	wantDownloads := []string{"https://img.test/before.jpg", "https://img.test/fail.png", "https://img.test/after.png?sig=secret", "https://img.test/detail.webp"}
+	dir := filepath.Join(cache, "triage-images", card.ID)
+	wantPaths := []string{filepath.Join(dir, "img-0.jpg"), filepath.Join(dir, "img-2.png"), filepath.Join(dir, "img-3.webp")}
+	if !slices.Equal(downloads, wantDownloads) || !slices.Equal(reports[0].ImagePaths, wantPaths) ||
+		reports[0].Description != "Open the panel" || reports[0].Title != card.Title {
+		t.Fatalf("downloads = %q, report = %+v", downloads, reports[0])
+	}
+	for _, path := range wantPaths {
+		if data, err := os.ReadFile(path); err != nil || string(data) != "screenshot" {
+			t.Fatalf("cached attachment %q = %q, %v", path, data, err)
+		}
+	}
+
+	card.ColumnStatus, card.VerifyGuide, card.ResolutionReasonDraft = store.ColumnPendingVerify, "Open the panel", "Fixed selection"
+	if err := engine.db.UpdateBugCard(t.Context(), card); err != nil {
+		t.Fatal(err)
+	}
+	downloads = nil
+	got, err := engine.Triage(t.Context(), TriageRequest{BugID: card.ID, ExtraContext: "New steps"})
+	if err != nil || got.WorkspaceRoot != mobile || got.ColumnStatus != card.ColumnStatus ||
+		got.VerifyGuide != card.VerifyGuide || got.ResolutionReasonDraft != card.ResolutionReasonDraft ||
+		len(reports) != 2 || reports[1].ExtraContext != "New steps" || !slices.Equal(reports[1].ImagePaths, wantPaths) ||
+		!slices.Equal(downloads, []string{wantDownloads[1]}) {
+		t.Fatalf("repeat triage = %+v, %v, reports = %+v, downloads = %q", got, err, reports, downloads)
+	}
+	target = project.WorkspaceRoot
+	got, err = engine.Triage(t.Context(), TriageRequest{BugID: card.ID})
+	if err != nil || got.WorkspaceRoot != target || got.ColumnStatus != store.ColumnTriaging ||
+		got.VerifyGuide != "" || got.ResolutionReasonDraft != "" {
+		t.Fatalf("verification state carried over to a different repo: %+v, %v", got, err)
+	}
+}
+
+func TestTriageContinuesWithoutUsableImages(t *testing.T) {
+	for _, tc := range []struct {
+		name, item string
+		configured bool
+	}{
+		{"unlinked", "", true}, {"no downloader", "42", false}, {"download failed", "42", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, cfg := engineFixture(t, false, classifyFunc(func(_ context.Context, _ config.BugProjectConfig, report boundary.Report) boundary.Result {
+				if len(report.ImagePaths) != 0 || !strings.Contains(report.Description, "Open panel") {
+					t.Fatalf("expected text-only report: %+v", report)
+				}
+				return frontendFinding()
+			}), nil)
+			card := addCard(t, engine, cfg, store.ColumnTriaging)
+			card.MeegleWorkItemID = tc.item
+			card.Description = "Open panel ![shot](https://img.test/image.png)"
+			if err := engine.db.UpdateBugCard(t.Context(), card); err != nil {
+				t.Fatal(err)
+			}
+			called := false
+			engine.CacheDir = t.TempDir()
+			if tc.configured {
+				engine.Downloader = downloadFunc(func(_, _, _, _ string) error {
+					called = true
+					return errors.New("unavailable")
+				})
+			}
+			got, err := engine.Triage(t.Context(), TriageRequest{BugID: card.ID})
+			if err != nil || got.BoundaryVerdict != store.BoundaryFrontendLocal || called != (tc.configured && tc.item != "") {
+				t.Fatalf("triage = %+v, %v, download attempted = %t", got, err, called)
 			}
 		})
 	}

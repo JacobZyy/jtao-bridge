@@ -21,6 +21,16 @@ func richText(value any) string {
 	return scalarText(value)
 }
 
+type ParsedDescription struct {
+	Text      string
+	ImageURLs []string
+}
+
+func ParseDescription(description string) ParsedDescription {
+	text, images := SplitDescription(description)
+	return ParsedDescription{Text: text, ImageURLs: images}
+}
+
 // SplitDescription separates screenshots and drops embedded attachment and mention metadata.
 func SplitDescription(description string) (string, []string) {
 	urls := []string{}

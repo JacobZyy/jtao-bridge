@@ -64,7 +64,22 @@ func bridgeFixture(t *testing.T) *Bridge {
 		return nil, nil, fmt.Errorf("unexpected Meegle command %v", args)
 	}))
 	b.engine.Meegle = b.meegle
+	b.engine.Downloader = b.meegle
 	return b
+}
+
+func TestOpenConfiguresTriageAttachments(t *testing.T) {
+	data := t.TempDir()
+	t.Setenv("JTAO_BRIDGE_CONFIG", filepath.Join(t.TempDir(), "config.json"))
+	t.Setenv("JTAO_BRIDGE_DB", filepath.Join(data, "board.db"))
+	b, err := Open(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if b.engine.Downloader != b.meegle || b.engine.CacheDir != filepath.Join(data, "cache") {
+		t.Fatalf("downloader = %T, cache = %q", b.engine.Downloader, b.engine.CacheDir)
+	}
 }
 
 func post(t *testing.T, b *Bridge, route, body string, want int) *httptest.ResponseRecorder {

@@ -53,6 +53,8 @@ All endpoints live under `/api/...` on `jtao-bridge` (proxied by T3 Code under `
   "meegle": {
     "authenticated": true,
     "lastSyncAt": "2026-12-10T14:00:00Z",
+    "pollIntervalMinutes": 20,
+    "nextPollAt": "2026-12-10T14:20:00Z",
     "error": ""
   },
   "jtao": {
@@ -63,6 +65,8 @@ All endpoints live under `/api/...` on `jtao-bridge` (proxied by T3 Code under `
 ```
 
 `lark.appId` identifies the resolved SDK credentials when `lark.hasCredentials` is `true`. Use `lark.ready` to check whether the listener is ready.
+
+`meegle.nextPollAt` is an RFC 3339 timestamp. It is omitted when polling is disabled. A manual sync refreshes the deadline immediately and the full interval starts again when a sync finishes. Changing the interval resets the deadline and publishes a new SSE snapshot.
 
 ### `GET /api/bugs/overview`
 
@@ -155,7 +159,11 @@ Server-Sent Events (`text/event-stream`) emitting:
 
 ### `POST /api/bugs/sync`
 Request: `{ "projectId"?: string }`
-Triggers immediate Meegle sync across enabled projects (or one project) and returns updated sync summary + snapshot.
+Syncs one specified enabled project or all enabled projects and returns the summary and snapshot. With no project ID and no enabled mappings, the bridge discovers accessible Meegle spaces and queries each one.
+
+Only `serve` starts a poller. The HTTP bridge, CLI, MCP and owner commands serialize imports for the same board using an empty SQLite lock file adjacent to the database (`<database>.sync.lock`). While polling is enabled, the service checks the lock file's modification time every 100 ms for resets from other processes. It also checks the shared sync audit when refreshing snapshots and before running a scheduled import.
+
+Sync skips resolved, closed and terminated issues, leaving existing local cards untouched. For open issues without a workspace, the bridge can resolve a linked story with `repoResolverCommand` and match repositories under `workspaceRoots` or the local jtao registry. It saves the workspace and target branch without authorizing any Feishu chats. New cards and unclassified cards in `triaging` receive read-only boundary checks. Sync never dispatches a fix, even when `autoDispatchFix` is enabled.
 
 ### `POST /api/bugs/triage`
 Request: `{ "bugId": string, "extraContext"?: string }`
@@ -170,16 +178,26 @@ Request: `{ "bugId": string, "targetColumn": string, "note"?: string }`
 Moves a card manually between non-terminal columns (`"triaging" | "fixing" | "needs_human" | "out_of_scope" | "pending_verify"`).
 Direct move to `"resolved"` MUST be rejected with HTTP 400; callers MUST use `POST /api/bugs/resolve`.
 
+Entering `fixing` through a move or dispatch attempts the linked Meegle item's `IN PROGRESS` transition and then posts `已接手处理中`. An item already in progress receives no duplicate comment. The bridge audits the result as `transition_meegle_in_progress`. Failures appear in `externalSyncError` and leave local fixing in place.
+
 ### `POST /api/bugs/resolve`
 Request: `{ "bugId": string, "resolutionReason": string, "transitionId"?: string, "replyInChat": boolean }`
-Human-initiated resolution endpoint:
+The board uses this human-confirmed action from any open column. Resolving a card does not cancel a running Solo job.
+
 1. Mints a single-use `HumanApprovalToken` inside the request handler.
-2. Calls Meegle CLI to transition the external work item state/node and backfill `resolutionReason`.
-3. Sends a Feishu chat reply ONLY if `replyInChat === true`.
-4. Updates the card to `columnStatus = "resolved"`, records `resolutionReasonFinal` and `externalSyncStatus` (`"synced"` or `"sync_failed"` with `externalSyncError`).
+2. When `transitionId` is omitted, looks up the unique `RESOLVED` or `已解决` transition. If no match is available the card stays open. For an already resolved item the state transition is skipped. Explicit state IDs and `node:<ID>` confirmations are supported.
+3. Writes the reason to `meegleResolveFieldKey` when configured, transitions the linked work item, then posts `已解决：<reason>`. A comment failure is recorded on the card and in the audit log without preventing resolution or a requested reply.
+4. Sends a Feishu chat reply ONLY if `replyInChat === true`.
+5. Updates the card to `columnStatus = "resolved"`, records `resolutionReasonFinal` and `externalSyncStatus` (`"synced"` or `"sync_failed"` with `externalSyncError`).
 
 ### `GET /api/bugs/config` & `POST /api/bugs/config`
-Reads or updates `~/.jtao-bridge/config.json` (`ownerOpenId`, `allowedChatIds`, `channelMode`, `projects`, `botEnabled`, `autoDispatchFix`).
+Reads or updates `~/.jtao-bridge/config.json`, including `ownerOpenId`, `allowedChatIds`, `channelMode`, `projects`, `botEnabled`, `autoDispatchFix`, `repoResolverCommand` and `workspaceRoots`. Omitted fields in a POST keep their existing values. Older config files use the following defaults.
+
+| Optional field | Default | Behavior |
+| --- | --- | --- |
+| `meeglePollIntervalMinutes` | `20` | `serve` waits this many minutes before the first sync and after each manual or scheduled sync. Accepts 0–1440. Set to 0 to disable automatic polling while keeping manual sync available. |
+| `onlyAssignedToMe` | `true` | Includes issues where the current Meegle user is one of the current assignees. |
+| `groupChatMuted` | `true` | Ignores group reports and records the results of owner commands locally without replying in the group. |
 
 ### `POST /api/bot/toggle`
 Request: `{ "enabled": boolean }`
@@ -217,7 +235,7 @@ The poll continues after the start request ends. On confirmation, the bridge sav
 
 ## 5. Four Hard Security Gates (`internal/gateway`)
 
-1. **Allowlist + `@me` Gate**: Only accept group messages where `chat_id` is in `allowedChatIds` AND (`mentions` contains `ownerOpenId` or direct P2P from `ownerOpenId`). Unmatched events are discarded in Go with 0 LLM calls.
+1. **Allowlist + `@me` Gate** accepts direct messages only from `ownerOpenId`. The owner can use `/bind`, `/unbind`, `/sync` and `/status` in groups even when muted. With mute disabled, group reports require an allowlisted chat and a mention of the owner or a mention by the owner. Rejected events never reach the classifier.
 2. **Idempotent Deduplication Gate**: Unique index on `(channel, idempotency_key)` in `bot_events` prevents duplicate cards on reconnect.
 3. **Single-Purpose `bug_specialist` Lock**: No general chat fallback; non-bug chatter is silently recorded as `ignored` with zero reply.
-4. **Physical Outbound Write Guard**: Automated background triage/reconciliation only holds local read/card/Solo-dispatch capabilities; Meegle transitions and Feishu chat replies require a `HumanApprovalToken` minted exclusively by `POST /api/bugs/resolve` or `jtao-bridge bug resolve --yes`.
+4. **Physical Outbound Write Guard** requires a `HumanApprovalToken` from `POST /api/bugs/resolve` or `jtao-bridge bug resolve --yes` for resolution writes and optional Feishu replies. Entering `fixing` grants a separate system token for one discovered `IN PROGRESS` transition and one fixed start comment on the exact linked item. Owner commands separately authorize one reply to the command message. Background imports make no external writes.

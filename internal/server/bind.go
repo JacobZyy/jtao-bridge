@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/JacobZyy/jtao-bridge/internal/bug"
 	"github.com/JacobZyy/jtao-bridge/internal/channel/meegle"
@@ -84,22 +85,11 @@ func (b *Bridge) bindProject(ctx context.Context, req BindRequest, adapter gatew
 	if req.ChatID == "" && chatID != "" && chatName == "" {
 		chatName, _ = b.lookupChatName(ctx, cfg.ChannelMode, adapter, chatID)
 	}
-	resolved, err := resolver.Invoke(ctx, cfg.RepoResolverCommand, resolver.ResolveInput{
-		ChatID: chatID, ChatName: chatName, MeegleProjectKey: story.ProjectKey, MeegleSimpleName: story.SimpleName,
-		MeegleStoryID: story.WorkItemID, MeegleStoryName: story.Name, MeegleStoryURL: story.URL, Hint: req.WorkspaceRoot,
-	})
+	repos, err := resolveRepos(ctx, cfg, story, chatID, chatName, req.WorkspaceRoot)
 	if err != nil {
 		return BindResult{}, err
 	}
-	var repos []config.BoundRepo
-	if len(cfg.RepoResolverCommand) != 0 {
-		roots := cfg.WorkspaceRoots
-		if req.WorkspaceRoot != "" {
-			roots = append([]string{req.WorkspaceRoot}, roots...)
-		}
-		repos = resolver.MatchLocalWorkspaces(resolved.Repos, roots, "")
-	}
-	project, err := b.saveBinding(ctx, story, chatID, req.WorkspaceRoot, repos)
+	project, err := b.saveBinding(ctx, story, bindingOptions{chatID: chatID, workspaceRoot: req.WorkspaceRoot, repos: repos})
 	if err != nil {
 		return BindResult{}, err
 	}
@@ -110,6 +100,69 @@ func (b *Bridge) bindProject(ctx context.Context, req BindRequest, adapter gatew
 		result.Message += "\n" + describeSync(summary)
 	}
 	return result, nil
+}
+
+func resolveRepos(ctx context.Context, cfg config.Config, story meegle.StoryInfo, chatID, chatName, hint string) ([]config.BoundRepo, error) {
+	if len(cfg.RepoResolverCommand) == 0 {
+		return nil, nil
+	}
+	resolved, err := resolver.Invoke(ctx, cfg.RepoResolverCommand, resolver.ResolveInput{
+		ChatID: chatID, ChatName: chatName, MeegleProjectKey: story.ProjectKey, MeegleSimpleName: story.SimpleName,
+		MeegleStoryID: story.WorkItemID, MeegleStoryName: story.Name, MeegleStoryURL: story.URL, Hint: hint,
+	})
+	if err != nil {
+		return nil, err
+	}
+	roots := cfg.WorkspaceRoots
+	if hint != "" {
+		roots = append([]string{hint}, roots...)
+	}
+	return resolver.MatchLocalWorkspaces(resolved.Repos, roots, ""), nil
+}
+
+func (b *Bridge) autoBindStory(ctx context.Context, project config.BugProjectConfig, item meegle.Bug) (config.BugProjectConfig, error) {
+	cfg := b.currentConfig()
+	for _, existing := range cfg.Projects {
+		if existing.MeegleProjectKey != project.MeegleProjectKey || existing.MeegleStoryID != item.LinkedStoryID {
+			continue
+		}
+		if !existing.Enabled {
+			return project, nil
+		}
+		if existing.WorkspaceRoot != "" {
+			return existing, nil
+		}
+		project = existing
+		break
+	}
+	if len(cfg.RepoResolverCommand) == 0 {
+		return project, nil
+	}
+	space := meegle.ProjectInfo{ProjectKey: project.MeegleProjectKey, Name: project.Name, SimpleName: project.MeegleSimpleName}
+	story := space.Story(item.LinkedStoryID, item.LinkedStoryName)
+	if project.MeegleStoryID == item.LinkedStoryID {
+		story.Name = cmp.Or(story.Name, project.MeegleStoryName)
+		story.URL = cmp.Or(project.MeegleStoryURL, story.URL)
+	}
+	if story.Name == "" {
+		lookupCtx, cancel := context.WithTimeout(ctx, time.Minute)
+		detail, err := b.getProjectStory(lookupCtx, space, item.LinkedStoryID)
+		cancel()
+		if err != nil {
+			return project, err
+		}
+		if detail.WorkItemID != item.LinkedStoryID || detail.ProjectKey != space.ProjectKey || strings.TrimSpace(detail.Name) == "" {
+			return project, fmt.Errorf("%w: expected story %s/%s", errBindingNotFound, space.ProjectKey, item.LinkedStoryID)
+		}
+		detail.URL = cmp.Or(detail.URL, story.URL)
+		story = detail
+	}
+	// A linked story maps a workspace, but does not authorize a Feishu chat or a recursive sync.
+	repos, err := resolveRepos(ctx, cfg, story, "", "", "")
+	if err != nil || len(repos) == 0 {
+		return project, err
+	}
+	return b.saveBinding(ctx, story, bindingOptions{automatic: true, repos: repos})
 }
 
 func (b *Bridge) lookupChatName(ctx context.Context, mode config.ChannelMode, adapter gateway.ChannelAdapter, chatID string) (string, error) {
@@ -216,7 +269,14 @@ func (b *Bridge) getProjectStory(ctx context.Context, project meegle.ProjectInfo
 	return story, err
 }
 
-func (b *Bridge) saveBinding(ctx context.Context, story meegle.StoryInfo, chatID, workspaceRoot string, repos []config.BoundRepo) (config.BugProjectConfig, error) {
+type bindingOptions struct {
+	chatID        string
+	workspaceRoot string
+	repos         []config.BoundRepo
+	automatic     bool
+}
+
+func (b *Bridge) saveBinding(ctx context.Context, story meegle.StoryInfo, opts bindingOptions) (config.BugProjectConfig, error) {
 	b.configMu.Lock()
 	defer b.configMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -226,14 +286,23 @@ func (b *Bridge) saveBinding(ctx context.Context, story meegle.StoryInfo, chatID
 	index := slices.IndexFunc(cfg.Projects, func(project config.BugProjectConfig) bool {
 		return project.MeegleProjectKey == story.ProjectKey && project.MeegleStoryID == story.WorkItemID
 	})
-	if index < 0 && chatID != "" {
+	if index < 0 && opts.chatID != "" {
 		index = slices.IndexFunc(cfg.Projects, func(project config.BugProjectConfig) bool {
-			return slices.Contains(project.FeishuChatIDs, chatID)
+			return slices.Contains(project.FeishuChatIDs, opts.chatID)
 		})
 	}
 	var project config.BugProjectConfig
 	if index >= 0 {
 		project = cfg.Projects[index]
+		// A manual binding or disable during the resolver command takes precedence.
+		if opts.automatic {
+			if !project.Enabled {
+				return config.BugProjectConfig{}, nil
+			}
+			if project.WorkspaceRoot != "" {
+				return project, nil
+			}
+		}
 	} else {
 		digest := sha256.Sum256([]byte(story.ProjectKey + "\x00" + story.WorkItemID))
 		project.ID = fmt.Sprintf("project_%x", digest[:12])
@@ -249,10 +318,10 @@ func (b *Bridge) saveBinding(ctx context.Context, story meegle.StoryInfo, chatID
 	project.MeegleBugType = cmp.Or(project.MeegleBugType, "issue")
 	project.RepoRole = cmp.Or(project.RepoRole, config.RepoRoleFrontend)
 	project.Enabled = true
-	if chatID != "" && !slices.Contains(project.FeishuChatIDs, chatID) {
-		project.FeishuChatIDs = append(slices.Clone(project.FeishuChatIDs), chatID)
+	if opts.chatID != "" && !slices.Contains(project.FeishuChatIDs, opts.chatID) {
+		project.FeishuChatIDs = append(slices.Clone(project.FeishuChatIDs), opts.chatID)
 	}
-	selectBindingWorkspace(&project, workspaceRoot, repos)
+	selectBindingWorkspace(&project, opts.workspaceRoot, opts.repos)
 	cfg.Projects = slices.Clone(cfg.Projects)
 	if index < 0 {
 		cfg.Projects = append(cfg.Projects, project)

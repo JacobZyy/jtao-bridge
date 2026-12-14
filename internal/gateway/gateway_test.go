@@ -18,7 +18,7 @@ import (
 func TestInboundAllowlistAndOpenIDs(t *testing.T) {
 	db := openStore(t, filepath.Join(t.TempDir(), "bridge.db"))
 	var handled []string
-	g := gateway.New(config.Config{OwnerOpenID: "ou_owner", AllowedChatIDs: []string{"oc_allowed"}}, db,
+	g := gateway.New(config.Config{OwnerOpenID: "ou_owner", AllowedChatIDs: []string{"oc_allowed"}, GroupChatMuted: new(bool)}, db,
 		func(_ context.Context, event gateway.InboundEvent) (bool, error) {
 			handled = append(handled, event.MessageID)
 			return event.Content == "Button is broken", nil
@@ -78,6 +78,36 @@ func TestInboundAllowlistAndOpenIDs(t *testing.T) {
 				t.Fatalf("calls=%v, row status=%q err=%v; want status %q", handled, entry.Status, err, tt.wantStatus)
 			}
 		})
+	}
+}
+
+func TestMutedGroupOnlyAcceptsOwnerCommands(t *testing.T) {
+	db := openStore(t, filepath.Join(t.TempDir(), "bridge.db"))
+	cfg := config.Config{OwnerOpenID: "ou_owner", AllowedChatIDs: []string{"oc_team"}}
+	g := gateway.New(cfg, db, func(context.Context, gateway.InboundEvent) (bool, error) { return true, nil })
+	for _, tc := range []struct {
+		text, sender string
+		want         bool
+	}{
+		{"/bug page crashes", "ou_owner", false},
+		{"Button is broken", "ou_reporter", false},
+		{"/bind", "ou_reporter", false},
+		{"/bind 42", "ou_owner", true},
+		{"/unbind", "ou_owner", true},
+		{"/sync", "ou_owner", true},
+		{"@_user_1 /status", "ou_owner", true},
+	} {
+		event := gateway.InboundEvent{
+			Channel: gateway.ChannelLarkIM, ChatType: gateway.ChatGroup, ChatID: "oc_team",
+			MessageID: tc.text, Content: tc.text, SenderOpenID: tc.sender, MentionOpenIDs: []string{"ou_owner"},
+		}
+		if err := g.HandleInbound(t.Context(), event); err != nil {
+			t.Fatal(err)
+		}
+		entry, err := db.GetBotEvent(t.Context(), event.Channel, event.MessageID)
+		if tc.want && (err != nil || entry.Status != "handled") || !tc.want && !errors.Is(err, sql.ErrNoRows) {
+			t.Errorf("message %q = %+v, %v", tc.text, entry, err)
+		}
 	}
 }
 

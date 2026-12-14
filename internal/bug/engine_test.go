@@ -60,6 +60,7 @@ func engineFixture(t *testing.T, autoDispatch bool, classifier BoundaryClassifie
 	cfg.BotEnabled = true
 	cfg.OwnerOpenID = "ou_owner"
 	cfg.AllowedChatIDs = []string{"oc_web"}
+	cfg.GroupChatMuted = new(bool)
 	cfg.AutoDispatchFix = autoDispatch
 	cfg.Projects = []config.BugProjectConfig{{
 		ID: "web", Name: "Web", Enabled: true, MeegleProjectKey: "web_project", MeegleBugType: "issue",
@@ -121,6 +122,25 @@ func TestGatewaySpecialistIgnoresChatterAndDeduplicatesBugs(t *testing.T) {
 	if card.ColumnStatus != store.ColumnTriaging || card.BoundaryVerdict != store.BoundaryFrontendLocal ||
 		card.SourceMessageID != "om_bug" || card.Reporter != "ou_reporter" || card.WorkspaceRoot != cfg.Projects[0].WorkspaceRoot {
 		t.Fatalf("created card: %+v", card)
+	}
+}
+
+func TestEngineDropsMutedGroupReports(t *testing.T) {
+	engine, cfg := engineFixture(t, false, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
+		return frontendFinding()
+	}), nil)
+	cfg.GroupChatMuted = nil
+	engine.currentConfig = func() config.Config { return cfg }
+	event := groupMessage("group", "Checkout button is broken")
+	if handled, err := engine.HandleInbound(t.Context(), event); handled || err != nil {
+		t.Fatalf("muted group = %t, %v", handled, err)
+	}
+	event.ChatType, event.SenderOpenID, event.MessageID = gateway.ChatDirect, cfg.OwnerOpenID, "direct"
+	if handled, err := engine.HandleInbound(t.Context(), event); !handled || err != nil {
+		t.Fatalf("owner direct message = %t, %v", handled, err)
+	}
+	if card := onlyCard(t, engine); card.SourceMessageID != "direct" {
+		t.Fatalf("unexpected card = %+v", card)
 	}
 }
 

@@ -31,9 +31,11 @@ type LarkHealth struct {
 }
 
 type MeegleHealth struct {
-	Authenticated bool   `json:"authenticated"`
-	LastSyncAt    string `json:"lastSyncAt"`
-	Error         string `json:"error"`
+	Authenticated       bool   `json:"authenticated"`
+	LastSyncAt          string `json:"lastSyncAt"`
+	PollIntervalMinutes int    `json:"pollIntervalMinutes"`
+	NextPollAt          string `json:"nextPollAt,omitempty"`
+	Error               string `json:"error"`
 }
 
 type JtaoHealth struct {
@@ -60,6 +62,12 @@ func (b *Bridge) Health(ctx context.Context) Health {
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) && meegle.Error == "" {
 		meegle.Error = err.Error()
+	}
+	// The schedule changes more frequently than the cached auth status.
+	next, minutes := b.pollSchedule(lastSync.CreatedAt)
+	meegle.PollIntervalMinutes = minutes
+	if !next.IsZero() {
+		meegle.NextPollAt = next.UTC().Format(time.RFC3339Nano)
 	}
 	path, err := exec.LookPath("jtao")
 	return Health{
@@ -155,11 +163,6 @@ func (b *Bridge) Sync(ctx context.Context, req bug.SyncRequest) (SyncResult, err
 	return SyncResult{Summary: summary, Snapshot: snapshot}, err
 }
 
-func (b *Bridge) syncMeegle(ctx context.Context, req bug.SyncRequest) (bug.SyncSummary, error) {
-	defer b.notify()
-	return b.engine.SyncMeegle(ctx, req, b.meegle)
-}
-
 func (b *Bridge) syncBoundProject(ctx context.Context, projectID string) bug.SyncSummary {
 	summary, err := b.syncMeegle(ctx, bug.SyncRequest{ProjectID: projectID})
 	if err != nil {
@@ -192,6 +195,10 @@ func (b *Bridge) CardWithLinks(ctx context.Context, card store.BugCard) (store.B
 }
 
 func wireConfig(cfg config.Config) config.Config {
+	minutes, onlyMine, muted := cfg.PollIntervalMinutes(), cfg.SyncOnlyAssignedToMe(), cfg.IsGroupChatMuted()
+	cfg.MeeglePollIntervalMinutes = &minutes
+	cfg.OnlyAssignedToMe = &onlyMine
+	cfg.GroupChatMuted = &muted
 	cfg.AllowedChatIDs = append([]string{}, cfg.AllowedChatIDs...)
 	cfg.RepoResolverCommand = append([]string{}, cfg.RepoResolverCommand...)
 	cfg.WorkspaceRoots = append([]string{}, cfg.WorkspaceRoots...)

@@ -35,6 +35,13 @@ type StoryInfo struct {
 	GroupType   string
 }
 
+func (p ProjectInfo) Story(id, name string) StoryInfo {
+	return StoryInfo{
+		ProjectKey: p.ProjectKey, ProjectName: p.Name, SimpleName: p.SimpleName,
+		WorkItemID: id, Name: name, URL: workItemURL(p.SimpleName, "story", id),
+	}
+}
+
 type MyWorkItem struct {
 	WorkItemRef
 	WorkItemType string
@@ -48,20 +55,31 @@ func (c *Client) DecodeURL(ctx context.Context, rawURL string) (DecodedURL, erro
 }
 
 func (c *Client) SearchProjects(ctx context.Context, query string) ([]ProjectInfo, error) {
-	data, err := c.call(ctx, "project", "search", struct {
+	req := struct {
 		ProjectKey string `json:"project_key,omitempty"`
 		PageNum    int    `json:"page_num"`
-	}{ProjectKey: query, PageNum: 1})
-	if err != nil {
-		return nil, err
+	}{ProjectKey: query, PageNum: 1}
+	var projects []ProjectInfo
+	for {
+		data, err := c.call(ctx, "project", "search", req)
+		if err != nil {
+			return nil, err
+		}
+		var result struct {
+			Projects   []ProjectInfo `json:"projects"`
+			Pagination struct {
+				HasMore bool `json:"has_more"`
+			} `json:"pagination"`
+		}
+		if err := json.Unmarshal(data, &result); err != nil {
+			return nil, fmt.Errorf("decode Meegle projects: %w", err)
+		}
+		projects = append(projects, result.Projects...)
+		if !result.Pagination.HasMore || len(result.Projects) == 0 {
+			return projects, nil
+		}
+		req.PageNum++
 	}
-	var result struct {
-		Projects []ProjectInfo `json:"projects"`
-	}
-	if err := json.Unmarshal(data, &result); err != nil {
-		return nil, fmt.Errorf("decode Meegle projects: %w", err)
-	}
-	return result.Projects, nil
 }
 
 func (c *Client) GetStory(ctx context.Context, projectKey, workItemID string) (StoryInfo, error) {
@@ -98,10 +116,10 @@ func (c *Client) GetStory(ctx context.Context, projectKey, workItemID string) (S
 	if key := attr.WorkItemType.Key; key != "" && key != "story" {
 		return StoryInfo{}, fmt.Errorf("Meegle work item %q has type %q, expected story", workItemID, key)
 	}
-	story := StoryInfo{
-		ProjectKey: cmp.Or(attr.Project.Key, projectKey), ProjectName: attr.Project.Name, SimpleName: attr.Project.SimpleName,
-		WorkItemID: cmp.Or(attr.WorkItemID.String(), workItemID), Name: cmp.Or(attr.WorkItemName, attr.Name),
+	project := ProjectInfo{
+		ProjectKey: cmp.Or(attr.Project.Key, projectKey), Name: attr.Project.Name, SimpleName: attr.Project.SimpleName,
 	}
+	story := project.Story(cmp.Or(attr.WorkItemID.String(), workItemID), cmp.Or(attr.WorkItemName, attr.Name))
 	for _, field := range result.Fields {
 		switch field.Key {
 		case "group_type":
@@ -121,7 +139,6 @@ func (c *Client) GetStory(ctx context.Context, projectKey, workItemID string) (S
 			}
 		}
 	}
-	story.URL = workItemURL(story.SimpleName, "story", story.WorkItemID)
 	return story, nil
 }
 

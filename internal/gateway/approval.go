@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 )
 
@@ -18,7 +19,7 @@ type ResolutionTarget struct {
 	ReplyMessageID string
 }
 
-// HumanApprovalToken authorizes target-bound writes for one human action.
+// HumanApprovalToken authorizes target-bound writes for one action.
 // Each approved write can be attempted once, including when its transport fails.
 type HumanApprovalToken struct {
 	approval *resolutionApproval
@@ -31,14 +32,19 @@ const (
 	writeMeegleUpdate
 	writeFeishuReply
 	writeResolution
+	writeMeegleInProgress
+	writeMeegleComment
 )
 
+const resolutionWrites = writeResolution | writeMeegleUpdate | writeMeegleTransition | writeMeegleComment | writeFeishuReply
+
 type resolutionApproval struct {
-	ctx    context.Context
-	target ResolutionTarget
-	mu     sync.Mutex
-	used   approvalWrite
-	closed bool
+	ctx     context.Context
+	target  ResolutionTarget
+	allowed approvalWrite
+	mu      sync.Mutex
+	used    approvalWrite
+	closed  bool
 }
 
 // WithHTTPResolution is called by POST /api/bugs/resolve after validating the
@@ -47,7 +53,7 @@ func WithHTTPResolution(req *http.Request, target ResolutionTarget, resolve func
 	if req == nil || req.Method != http.MethodPost || req.URL == nil || req.URL.Path != "/api/bugs/resolve" {
 		return fmt.Errorf("%w: expected POST /api/bugs/resolve", ErrHumanApprovalRequired)
 	}
-	return withApproval(req.Context(), target, resolve)
+	return withApproval(req.Context(), target, resolutionWrites, resolve)
 }
 
 // WithCLIResolution is called by bug resolve after parsing the --yes flag.
@@ -55,7 +61,17 @@ func WithCLIResolution(ctx context.Context, yes bool, target ResolutionTarget, r
 	if !yes {
 		return fmt.Errorf("%w: bug resolve requires --yes", ErrHumanApprovalRequired)
 	}
-	return withApproval(ctx, target, resolve)
+	return withApproval(ctx, target, resolutionWrites, resolve)
+}
+
+// WithSystemInProgressTransition only permits the adapter's fixed IN PROGRESS
+// operation and one start comment. It cannot authorize an arbitrary transition ID.
+func WithSystemInProgressTransition(projectKey, workItemID string, fn func(*HumanApprovalToken) error) error {
+	if strings.TrimSpace(projectKey) == "" || strings.TrimSpace(workItemID) == "" {
+		return ErrHumanApprovalRequired
+	}
+	target := ResolutionTarget{MeegleProjectKey: projectKey, MeegleWorkItemID: workItemID}
+	return withApproval(context.Background(), target, writeMeegleInProgress|writeMeegleComment, fn)
 }
 
 // WithOwnerCommandReply authorizes a single reply to the owner's command message.
@@ -63,14 +79,14 @@ func WithOwnerCommandReply(senderOpenID, ownerOpenID, messageID string, fn func(
 	if senderOpenID == "" || senderOpenID != ownerOpenID || messageID == "" {
 		return ErrHumanApprovalRequired
 	}
-	return withApproval(context.Background(), ResolutionTarget{ReplyMessageID: messageID}, fn)
+	return withApproval(context.Background(), ResolutionTarget{ReplyMessageID: messageID}, writeFeishuReply, fn)
 }
 
-func withApproval(ctx context.Context, target ResolutionTarget, fn func(*HumanApprovalToken) error) error {
+func withApproval(ctx context.Context, target ResolutionTarget, allowed approvalWrite, fn func(*HumanApprovalToken) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	approval := &resolutionApproval{ctx: ctx, target: target}
+	approval := &resolutionApproval{ctx: ctx, target: target, allowed: allowed}
 	defer func() {
 		approval.mu.Lock()
 		approval.closed = true
@@ -81,6 +97,18 @@ func withApproval(ctx context.Context, target ResolutionTarget, fn func(*HumanAp
 
 func (token *HumanApprovalToken) AuthorizeMeegleTransition(projectKey, workItemID string) error {
 	return token.consume(writeMeegleTransition, projectKey, workItemID)
+}
+
+func (token *HumanApprovalToken) AuthorizeMeegleInProgress(projectKey, workItemID string) error {
+	return token.consume(writeMeegleInProgress, projectKey, workItemID)
+}
+
+func (token *HumanApprovalToken) IsSystemInProgress() bool {
+	return token != nil && token.approval != nil && token.approval.allowed&writeMeegleInProgress != 0
+}
+
+func (token *HumanApprovalToken) AuthorizeMeegleComment(projectKey, workItemID string) error {
+	return token.consume(writeMeegleComment, projectKey, workItemID)
 }
 
 func (token *HumanApprovalToken) AuthorizeMeegleUpdate(projectKey, workItemID string) error {
@@ -119,7 +147,7 @@ func (token *HumanApprovalToken) consume(write approvalWrite, projectKey, id str
 func (approval *resolutionApproval) consume(write approvalWrite) error {
 	approval.mu.Lock()
 	defer approval.mu.Unlock()
-	if approval.closed || approval.ctx.Err() != nil || approval.used&write != 0 {
+	if approval.allowed&write == 0 || approval.closed || approval.ctx.Err() != nil || approval.used&write != 0 {
 		return ErrHumanApprovalRequired
 	}
 	approval.used |= write

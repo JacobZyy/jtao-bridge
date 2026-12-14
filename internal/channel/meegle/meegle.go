@@ -2,10 +2,12 @@ package meegle
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/JacobZyy/jtao-bridge/internal/channel"
@@ -42,6 +44,8 @@ type GroupPage struct {
 type WorkItemRef struct {
 	ProjectKey string `json:"project_key"`
 	WorkItemID string `json:"work_item_id"`
+	// Only transition discovery needs the configured work item type.
+	WorkflowType string `json:"-"`
 }
 
 type GetRequest struct {
@@ -96,6 +100,92 @@ func (c *Client) ListStateTransitions(ctx context.Context, req StateTransitionsR
 	return c.call(ctx, "workflow", "list-state-transitions", req)
 }
 
+func (c *Client) FindStateTransitionID(ctx context.Context, item WorkItemRef, targetKeys, targetNames []string) (currentStateKey, transitionID string, found bool, err error) {
+	data, err := c.ListStateTransitions(ctx, StateTransitionsRequest{
+		WorkItemRef: item, WorkItemType: cmp.Or(item.WorkflowType, "issue"), UserKey: "current_login_user()",
+	})
+	if err != nil {
+		return "", "", false, err
+	}
+	type transition struct {
+		ID   any    `json:"id"`
+		Key  string `json:"state_key"`
+		Name string `json:"state_name"`
+		// Older CLI versions return an array or list of transition_id entries.
+		LegacyID     any    `json:"transition_id"`
+		ToStatusName string `json:"to_status_name"`
+		StatusName   string `json:"status_name"`
+		ToStatus     struct {
+			Name  string `json:"name"`
+			Label string `json:"label"`
+			Key   string `json:"key"`
+		} `json:"to_status"`
+	}
+	var state struct {
+		Key         string       `json:"state_key"`
+		Name        string       `json:"state_name"`
+		Transitions []transition `json:"transition"`
+		List        []transition `json:"list"`
+		Legacy      []transition `json:"transitions"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("[")) {
+		err = decoder.Decode(&state.Transitions)
+	} else {
+		err = decoder.Decode(&state)
+	}
+	if err != nil {
+		return "", "", false, fmt.Errorf("decode Meegle state transitions: %w", err)
+	}
+	matches := func(targets []string, value string) bool {
+		value = strings.TrimSpace(value)
+		return value != "" && slices.ContainsFunc(targets, func(target string) bool {
+			return strings.EqualFold(value, strings.TrimSpace(target))
+		})
+	}
+	currentStateKey = cmp.Or(strings.TrimSpace(state.Key), strings.TrimSpace(state.Name))
+	terminalTarget := slices.ContainsFunc(slices.Concat(targetKeys, targetNames), func(s string) bool {
+		return IsTerminalStatus(s, "")
+	})
+	for _, candidate := range slices.Concat(state.Transitions, state.List, state.Legacy) {
+		key := cmp.Or(candidate.Key, candidate.ToStatus.Key)
+		name := cmp.Or(candidate.Name, candidate.ToStatusName, candidate.ToStatus.Name, candidate.ToStatus.Label, candidate.StatusName)
+		if !matches(targetKeys, key) && !matches(targetNames, name) && !matches(targetKeys, name) {
+			continue
+		}
+		// Never allow a localized label to redirect a start operation to a terminal state.
+		if IsTerminalStatus(key, name) && !terminalTarget {
+			continue
+		}
+		id := cmp.Or(scalarText(candidate.ID), scalarText(candidate.LegacyID))
+		if id == "" {
+			continue
+		}
+		if transitionID != "" && transitionID != id {
+			return currentStateKey, "", false, nil
+		}
+		transitionID = id
+	}
+	return currentStateKey, transitionID, transitionID != "", nil
+}
+
+const StartComment = "已接手处理中"
+
+func (c *Client) CommentAdd(ctx context.Context, approval *gateway.HumanApprovalToken, item WorkItemRef, content string) error {
+	if approval.IsSystemInProgress() && content != StartComment {
+		return gateway.ErrHumanApprovalRequired
+	}
+	if err := approval.AuthorizeMeegleComment(item.ProjectKey, item.WorkItemID); err != nil {
+		return err
+	}
+	_, err := c.call(ctx, "comment", "add", struct {
+		WorkItemRef
+		Content string `json:"content"`
+	}{item, content})
+	return err
+}
+
 func (c *Client) TransitionState(ctx context.Context, approval *gateway.HumanApprovalToken, item WorkItemRef, transitionID string) error {
 	if transitionID == "" {
 		return errors.New("Meegle state transition ID is required")
@@ -103,6 +193,33 @@ func (c *Client) TransitionState(ctx context.Context, approval *gateway.HumanApp
 	if err := approval.AuthorizeMeegleTransition(item.ProjectKey, item.WorkItemID); err != nil {
 		return err
 	}
+	return c.transitionState(ctx, item, transitionID)
+}
+
+// TransitionInProgress never accepts a caller-supplied transition ID. Only
+// IDs discovered for this work item and destination can use a system token.
+func (c *Client) TransitionInProgress(ctx context.Context, approval *gateway.HumanApprovalToken, item WorkItemRef) (bool, error) {
+	if err := approval.AuthorizeMeegleInProgress(item.ProjectKey, item.WorkItemID); err != nil {
+		return false, err
+	}
+	current, id, found, err := c.FindStateTransitionID(ctx, item, []string{"IN PROGRESS", "IN_PROGRESS"}, []string{"处理中"})
+	if err != nil {
+		return false, fmt.Errorf("discover Meegle IN PROGRESS transition: %w", err)
+	}
+	switch strings.ToUpper(strings.TrimSpace(current)) {
+	case "IN PROGRESS", "IN_PROGRESS", "处理中":
+		return false, nil
+	}
+	if !found {
+		return false, errors.New("no unique Meegle IN PROGRESS transition found")
+	}
+	if err := c.transitionState(ctx, item, id); err != nil {
+		return false, fmt.Errorf("transition Meegle work item to IN PROGRESS: %w", err)
+	}
+	return true, nil
+}
+
+func (c *Client) transitionState(ctx context.Context, item WorkItemRef, transitionID string) error {
 	_, err := c.call(ctx, "workflow", "transition-state", struct {
 		WorkItemRef
 		TransitionID string `json:"transition_id"`

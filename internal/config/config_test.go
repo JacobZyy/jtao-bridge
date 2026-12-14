@@ -8,7 +8,32 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestSyncDefaultsAndOverrides(t *testing.T) {
+	cfg, err := decodeConfig("config.json", []byte(`{"projects":[]}`))
+	if err != nil || cfg.PollIntervalMinutes() != 20 || cfg.PollInterval() != 20*time.Minute ||
+		!cfg.SyncOnlyAssignedToMe() || !cfg.IsGroupChatMuted() {
+		t.Fatalf("legacy config = %+v, %v", cfg, err)
+	}
+	const disabled = `{"meeglePollIntervalMinutes":0,"onlyAssignedToMe":false,"groupChatMuted":false}`
+	cfg, err = decodeConfig("config.json", []byte(disabled))
+	if err != nil || cfg.PollIntervalMinutes() != 0 || cfg.PollInterval() != 0 ||
+		cfg.SyncOnlyAssignedToMe() || cfg.IsGroupChatMuted() {
+		t.Fatalf("explicit overrides = %+v, %v", cfg, err)
+	}
+	for _, minutes := range []int{-1, 1, 1440, 1441} {
+		cfg.MeeglePollIntervalMinutes = &minutes
+		valid := minutes >= 0 && minutes <= 1440
+		if err := cfg.Validate(); (err == nil) != valid {
+			t.Errorf("validate %d minutes = %v", minutes, err)
+		}
+		if got := cfg.PollInterval(); got != time.Duration(max(0, minutes))*time.Minute {
+			t.Errorf("interval for %d = %s", minutes, got)
+		}
+	}
+}
 
 func TestPaths(t *testing.T) {
 	home := t.TempDir()

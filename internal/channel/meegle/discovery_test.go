@@ -9,8 +9,10 @@ import (
 	"testing"
 )
 
+const bugSelect = "SELECT `work_item_id`, `name`, `description`, `owner`, `work_item_status`"
+
 func TestListBugsDecodesRealAndFlatRows(t *testing.T) {
-	const query = "SELECT `work_item_id`, `name`, `description`, `owner` FROM `project`.`issue` WHERE `archiving_date` IS NULL"
+	const query = bugSelect + ", `_field_linked_story` FROM `project`.`issue` WHERE `archiving_date` IS NULL AND array_contains(`current_status_operator`, current_login_user())"
 	client := readFixtureClient(t, queryFixture("project", query, `{
 		"session_id":"session","list":[{"count":2,"group_infos":[{"group_id":"1"}]}],
 		"data":{"1":[
@@ -19,23 +21,27 @@ func TestListBugsDecodesRealAndFlatRows(t *testing.T) {
 				{"key":"name","value":{"string_value":"Cannot checkout"}},
 				{"key":"description","value":{"string_value":"Retry opens a blank page"}},
 				{"key":"owner","value":{"user_value":{"name_cn":"测试用户","email":"qa@example.invalid","user_key":"user"}}},
-				{"key":"work_item_status","value":{"key_label_value_list":[{"key":"OPEN","label":"打开"}]}}
+				{"key":"work_item_status","value":{"key_label_value_list":[{"key":"OPEN","label":"打开"}]}},
+				{"key":"_field_linked_story","value":{"struct_value":{"id":9007199254740995,"name":"Checkout"}}}
 			]},
 			{"work_item_id":7207188230,"name":"Broken labels","description":"Labels overlap",
-				"owner":"Legacy owner","url":"https://example.invalid/legacy"}
+				"owner":"Legacy owner","url":"https://example.invalid/legacy",
+				"work_item_status":"CLOSED","_field_linked_story":{"id":"42","name":"Labels"}}
 		]}
 	}`))
 	want := []Bug{
 		{
 			ID: "9007199254740993", Title: "Cannot checkout", Description: "Retry opens a blank page", Reporter: "测试用户",
-			URL: "https://project.feishu.cn/product/issue/detail/9007199254740993",
+			URL:       "https://project.feishu.cn/product/issue/detail/9007199254740993",
+			StatusKey: "OPEN", StatusName: "打开", LinkedStoryID: "9007199254740995", LinkedStoryName: "Checkout",
 		},
 		{
 			ID: "7207188230", Title: "Broken labels", Description: "Labels overlap", Reporter: "Legacy owner",
-			URL: "https://example.invalid/legacy",
+			URL:       "https://example.invalid/legacy",
+			StatusKey: "CLOSED", StatusName: "CLOSED", LinkedStoryID: "42", LinkedStoryName: "Labels",
 		},
 	}
-	got, err := client.ListBugsWithOptions(t.Context(), ListBugsOptions{ProjectKey: "project", SimpleName: "product"})
+	got, err := client.ListBugsWithOptions(t.Context(), ListBugsOptions{ProjectKey: "project", SimpleName: "product", OnlyAssignedToMe: true, IncludeLinkedStory: true})
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("ListBugsWithOptions = %+v, %v, want %+v", got, err, want)
 	}
@@ -63,7 +69,7 @@ func TestListBugsFiltersByExactStoryName(t *testing.T) {
 			if tc.metadata != "" {
 				fixtures = append(fixtures, readFixture{"workitem", "meta-fields", fieldsParams, tc.metadata})
 			}
-			query := "SELECT `work_item_id`, `name`, `description`, `owner` FROM `project`.`issue` WHERE `" +
+			query := bugSelect + " FROM `project`.`issue` WHERE `" +
 				tc.wantField + "` = 'Owner''s checkout \\\\ refresh' AND `archiving_date` IS NULL"
 			fixtures = append(fixtures, queryFixture("project", query, `{"list":[]}`))
 			client := readFixtureClient(t, fixtures...)
@@ -74,6 +80,80 @@ func TestListBugsFiltersByExactStoryName(t *testing.T) {
 				t.Fatalf("ListBugsWithOptions = %+v, %v", bugs, err)
 			}
 		})
+	}
+}
+
+func TestListBugsOptionalStoryFallbackKeepsFilters(t *testing.T) {
+	const scope = " FROM `project`.`issue` WHERE `custom_story` = 'Checkout' AND `archiving_date` IS NULL AND array_contains(`current_status_operator`, current_login_user())"
+	for _, tc := range []struct {
+		message string
+		retry   bool
+	}{
+		{"metadata error: _field_linked_story not found", true},
+		{"Permission denied", false},
+	} {
+		t.Run(tc.message, func(t *testing.T) {
+			calls := 0
+			client := New("", runnerFunc(func(_ context.Context, binary string, args ...string) ([]byte, []byte, error) {
+				calls++
+				if calls == 1 {
+					want := queryFixture("project", bugSelect+", `_field_linked_story`"+scope, "")
+					assertCommand(t, binary, args, "workitem", "query", want.params)
+					return []byte(`{"error":{"message":"` + tc.message + `"}}`), nil, nil
+				}
+				want := queryFixture("project", bugSelect+scope, "")
+				assertCommand(t, binary, args, "workitem", "query", want.params)
+				return []byte(`{"data":{"list":[{"work_item_id":1,"name":"Broken page","work_item_status":"OPEN"}]}}`), nil, nil
+			}))
+			got, err := client.ListBugsWithOptions(t.Context(), ListBugsOptions{
+				ProjectKey: "project", StoryFieldKey: "custom_story", StoryName: "Checkout",
+				IncludeLinkedStory: true, OnlyAssignedToMe: true,
+			})
+			if tc.retry {
+				if err != nil || calls != 2 || len(got) != 1 || got[0].StatusKey != "OPEN" || got[0].LinkedStoryID != "" {
+					t.Fatalf("fallback = %+v, %v, calls = %d", got, err, calls)
+				}
+			} else if err == nil || calls != 1 || !strings.Contains(err.Error(), tc.message) {
+				t.Fatalf("unexpected retry or error = %v, calls = %d", err, calls)
+			}
+		})
+	}
+}
+
+func TestBugStatusAndRelationValues(t *testing.T) {
+	bugs, err := decodeBugs(json.RawMessage(`[
+		{"work_item_id":1,"name":"A","work_item_status":{"key_label_value_list":[{"key":"systemEnded","label":"已终止"}]},"_field_linked_story":9007199254740997},
+		{"work_item_id":2,"name":"B","work_item_status":"已解决","_field_linked_story":"42"},
+		{"moql_field_list":[{"key":"work_item_id","value":{"long_value":3}},{"key":"name","value":{"string_value":"C"}},
+			{"key":"work_item_status","value":{"string_value":"resolved"}},
+			{"key":"_field_linked_story","value":{"struct_value":"{\"id\":43,\"name\":\"Story\"}"}}]}
+	]`))
+	if err != nil || len(bugs) != 3 || bugs[0].StatusName != "已终止" || bugs[2].LinkedStoryName != "Story" {
+		t.Fatalf("decode = %+v, %v", bugs, err)
+	}
+	for i, id := range []string{"9007199254740997", "42", "43"} {
+		if bugs[i].LinkedStoryID != id || !IsTerminalStatus(bugs[i].StatusKey, bugs[i].StatusName) {
+			t.Errorf("bug %d = %+v", i, bugs[i])
+		}
+	}
+	for _, status := range []string{"RESOLVED", "Closed", "systemEnded", "已解决", "已关闭", "已终止"} {
+		if !IsTerminalStatus(status, "") || !IsTerminalStatus("custom", status) {
+			t.Errorf("unrecognized terminal status %q", status)
+		}
+	}
+	if IsTerminalStatus("UNRESOLVED", "未解决") || IsTerminalStatus("", "") {
+		t.Fatal("open or unknown status treated as terminal")
+	}
+}
+
+func TestSearchAllProjectPages(t *testing.T) {
+	client := readFixtureClient(t,
+		readFixture{"project", "search", `{"page_num":1}`, `{"projects":[{"project_key":"a"}],"pagination":{"has_more":true}}`},
+		readFixture{"project", "search", `{"page_num":2}`, `{"projects":[{"project_key":"b"}]}`},
+	)
+	got, err := client.SearchProjects(t.Context(), "")
+	if err != nil || len(got) != 2 || got[0].ProjectKey != "a" || got[1].ProjectKey != "b" {
+		t.Fatalf("projects = %+v, %v", got, err)
 	}
 }
 

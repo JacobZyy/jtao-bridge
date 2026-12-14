@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 type ChannelMode string
@@ -33,14 +34,17 @@ const (
 )
 
 type Config struct {
-	OwnerOpenID         string             `json:"ownerOpenId"`
-	AllowedChatIDs      []string           `json:"allowedChatIds"`
-	ChannelMode         ChannelMode        `json:"channelMode"`
-	BotEnabled          bool               `json:"botEnabled"`
-	AutoDispatchFix     bool               `json:"autoDispatchFix"`
-	Projects            []BugProjectConfig `json:"projects"`
-	RepoResolverCommand []string           `json:"repoResolverCommand"`
-	WorkspaceRoots      []string           `json:"workspaceRoots"`
+	OwnerOpenID               string             `json:"ownerOpenId"`
+	AllowedChatIDs            []string           `json:"allowedChatIds"`
+	ChannelMode               ChannelMode        `json:"channelMode"`
+	BotEnabled                bool               `json:"botEnabled"`
+	AutoDispatchFix           bool               `json:"autoDispatchFix"`
+	MeeglePollIntervalMinutes *int               `json:"meeglePollIntervalMinutes,omitempty"`
+	OnlyAssignedToMe          *bool              `json:"onlyAssignedToMe,omitempty"`
+	GroupChatMuted            *bool              `json:"groupChatMuted,omitempty"`
+	Projects                  []BugProjectConfig `json:"projects"`
+	RepoResolverCommand       []string           `json:"repoResolverCommand"`
+	WorkspaceRoots            []string           `json:"workspaceRoots"`
 }
 
 type BugProjectConfig struct {
@@ -83,6 +87,25 @@ func Default() Config {
 		RepoResolverCommand: []string{},
 		WorkspaceRoots:      []string{},
 	}
+}
+
+func (cfg Config) PollIntervalMinutes() int {
+	if cfg.MeeglePollIntervalMinutes == nil {
+		return 20
+	}
+	return max(0, *cfg.MeeglePollIntervalMinutes)
+}
+
+func (cfg Config) PollInterval() time.Duration {
+	return time.Duration(cfg.PollIntervalMinutes()) * time.Minute
+}
+
+func (cfg Config) SyncOnlyAssignedToMe() bool {
+	return cfg.OnlyAssignedToMe == nil || *cfg.OnlyAssignedToMe
+}
+
+func (cfg Config) IsGroupChatMuted() bool {
+	return cfg.GroupChatMuted == nil || *cfg.GroupChatMuted
 }
 
 func ConfigPath() (string, error) {
@@ -184,6 +207,9 @@ func saveFile(path, kind string, data []byte, replace bool) error {
 }
 
 func (cfg Config) Validate() error {
+	if minutes := cfg.MeeglePollIntervalMinutes; minutes != nil && (*minutes < 0 || *minutes > 1440) {
+		return errors.New("meeglePollIntervalMinutes must be between 0 and 1440")
+	}
 	switch cfg.ChannelMode {
 	case ChannelModeLarkCLI, ChannelModeSDKWS:
 	default:

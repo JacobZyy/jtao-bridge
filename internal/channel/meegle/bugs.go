@@ -12,11 +12,25 @@ import (
 )
 
 type Bug struct {
-	ID          string
-	Title       string
-	Description string
-	Reporter    string
-	URL         string
+	ID              string
+	Title           string
+	Description     string
+	Reporter        string
+	URL             string
+	StatusKey       string
+	StatusName      string
+	LinkedStoryID   string
+	LinkedStoryName string
+}
+
+func IsTerminalStatus(statusKey, statusName string) bool {
+	for _, value := range []string{statusKey, statusName} {
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "resolved", "closed", "systemended", "已解决", "已关闭", "已终止":
+			return true
+		}
+	}
+	return false
 }
 
 type AuthStatus struct {
@@ -33,11 +47,13 @@ func (c *Client) AuthStatus(ctx context.Context) (AuthStatus, error) {
 const mqlPageSize = 50
 
 type ListBugsOptions struct {
-	ProjectKey    string
-	SimpleName    string
-	WorkItemType  string
-	StoryFieldKey string
-	StoryName     string
+	ProjectKey         string
+	SimpleName         string
+	WorkItemType       string
+	StoryFieldKey      string
+	StoryName          string
+	OnlyAssignedToMe   bool
+	IncludeLinkedStory bool
 }
 
 func (c *Client) ListBugs(ctx context.Context, projectKey, workItemType string) ([]Bug, error) {
@@ -67,8 +83,22 @@ func (c *Client) ListBugsWithOptions(ctx context.Context, opts ListBugsOptions) 
 		// Meegle resolves related work items by exact name.
 		filter = fmt.Sprintf("`%s` = %s AND %s", field, mqlString(opts.StoryName), filter)
 	}
-	query := fmt.Sprintf("SELECT `work_item_id`, `name`, `description`, `owner` FROM `%s`.`%s` WHERE %s", opts.ProjectKey, opts.WorkItemType, filter)
-	data, err := c.Query(ctx, QueryRequest{ProjectKey: opts.ProjectKey, MQL: query})
+	if opts.OnlyAssignedToMe {
+		filter += " AND array_contains(`current_status_operator`, current_login_user())"
+	}
+	query := func(includeStory bool) (json.RawMessage, error) {
+		fields := "`work_item_id`, `name`, `description`, `owner`, `work_item_status`"
+		if includeStory {
+			fields += ", `_field_linked_story`"
+		}
+		mql := fmt.Sprintf("SELECT %s FROM `%s`.`%s` WHERE %s", fields, opts.ProjectKey, opts.WorkItemType, filter)
+		return c.Query(ctx, QueryRequest{ProjectKey: opts.ProjectKey, MQL: mql})
+	}
+	data, err := query(opts.IncludeLinkedStory)
+	if err != nil && opts.IncludeLinkedStory && missingStoryField(err) {
+		// Only the projected column is optional. Never broaden a scoped WHERE.
+		data, err = query(false)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -115,6 +145,16 @@ func (c *Client) ListBugsWithOptions(ctx context.Context, opts ListBugsOptions) 
 		}
 	}
 	return bugs, nil
+}
+
+func missingStoryField(err error) bool {
+	message := strings.ToLower(err.Error())
+	if strings.Contains(message, "metadata") || strings.Contains(message, "元数据") {
+		return true
+	}
+	return strings.Contains(message, "_field_linked_story") &&
+		(strings.Contains(message, "not found") || strings.Contains(message, "unknown") ||
+			strings.Contains(message, "does not exist") || strings.Contains(message, "不存在"))
 }
 
 func (c *Client) storyFieldKey(ctx context.Context, projectKey, workItemType string) (string, error) {
@@ -179,12 +219,71 @@ func decodeBugs(data json.RawMessage) ([]Bug, error) {
 	}
 	var bugs []Bug
 	for _, row := range rows {
+		statusKey, statusName := bugStatus(row["work_item_status"])
+		storyID, storyName := linkedStory(row["_field_linked_story"])
 		bugs = append(bugs, Bug{
 			ID: row.text("work_item_id"), Title: row.text("name"), Description: row.text("description"),
 			Reporter: row.text("owner"), URL: row.text("url"),
+			StatusKey: statusKey, StatusName: statusName, LinkedStoryID: storyID, LinkedStoryName: storyName,
 		})
 	}
 	return bugs, nil
+}
+
+func bugStatus(value any) (string, string) {
+	if field, ok := value.(map[string]any); ok {
+		if labels, ok := field["key_label_value_list"].([]any); ok && len(labels) > 0 {
+			return bugStatus(labels[0])
+		}
+		if field["key"] != nil || field["label"] != nil {
+			return scalarText(field["key"]), scalarText(field["label"])
+		}
+	}
+	status := scalarText(value)
+	return status, status
+}
+
+func linkedStory(value any) (string, string) {
+	switch field := value.(type) {
+	case map[string]any:
+		if nested := field["struct_value"]; nested != nil {
+			return linkedStory(nested)
+		}
+		if field["id"] != nil || field["work_item_id"] != nil {
+			return cmp.Or(scalarText(field["id"]), scalarText(field["work_item_id"])),
+				cmp.Or(scalarText(field["name"]), scalarText(field["work_item_name"]))
+		}
+		if nested := field["string_value"]; nested != nil {
+			return linkedStory(nested)
+		}
+	case string:
+		// Some spaces serialize the related work item as a JSON string.
+		if strings.HasPrefix(strings.TrimSpace(field), "{") {
+			var object map[string]any
+			decoder := json.NewDecoder(strings.NewReader(field))
+			decoder.UseNumber()
+			if decoder.Decode(&object) != nil {
+				return "", ""
+			}
+			return linkedStory(object)
+		}
+	}
+	return scalarText(value), ""
+}
+
+func scalarText(value any) string {
+	switch v := value.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case json.Number:
+		return v.String()
+	case map[string]any:
+		if v["long_value"] != nil {
+			return scalarText(v["long_value"])
+		}
+		return scalarText(v["string_value"])
+	}
+	return ""
 }
 
 type queryRow map[string]any
@@ -246,6 +345,10 @@ func unwrapMQLFields(fields []any) queryRow {
 	for _, raw := range fields {
 		field, _ := raw.(map[string]any)
 		key, _ := field["key"].(string)
+		if key == "work_item_status" || key == "_field_linked_story" {
+			row[key] = field["value"]
+			continue
+		}
 		value, _ := field["value"].(map[string]any)
 		switch {
 		case value["long_value"] != nil:

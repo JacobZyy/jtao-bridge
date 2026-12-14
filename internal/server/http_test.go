@@ -63,6 +63,7 @@ func bridgeFixture(t *testing.T) *Bridge {
 		}
 		return nil, nil, fmt.Errorf("unexpected Meegle command %v", args)
 	}))
+	b.engine.Meegle = b.meegle
 	return b
 }
 
@@ -188,7 +189,7 @@ func TestSyncImportsAndRefreshesMeegleBugs(t *testing.T) {
 	}))
 	post(t, b, "/api/bugs/sync", `{"projectId":"missing"}`, http.StatusNotFound)
 	result := responseAs[SyncResult](t, post(t, b, "/api/bugs/sync", `{"projectId":"web"}`, http.StatusOK))
-	if queryCount != 2 || result.Summary.Created != 51 || result.Snapshot.Counts.Triaging != 51 || result.Snapshot.Health.Meegle.LastSyncAt == "" {
+	if queryCount != 2 || result.Summary.Created != 51 || result.Snapshot.Counts.NeedsHuman != 51 || result.Snapshot.Health.Meegle.LastSyncAt == "" {
 		t.Fatalf("sync summary = %+v, counts = %+v, health = %+v", result.Summary, result.Snapshot.Counts, result.Snapshot.Health)
 	}
 	card, err := b.db.GetBugCardByMeegleWorkItem(t.Context(), "frontend", "9007199254740993")
@@ -278,8 +279,8 @@ func TestResolveRequiresApprovalAndHonorsReplyFlag(t *testing.T) {
 		failWrite bool
 		calls     []string
 	}{
-		{name: "resolve without a reply", calls: []string{"workitem update", "workflow transition-state"}},
-		{name: "resolve and reply", reply: true, calls: []string{"workitem update", "workflow transition-state", "im +messages-reply"}},
+		{name: "resolve without a reply", calls: []string{"workitem update", "workflow transition-state", "comment add"}},
+		{name: "resolve and reply", reply: true, calls: []string{"workitem update", "workflow transition-state", "comment add", "im +messages-reply"}},
 		{name: "record external failure", reply: true, failWrite: true, calls: []string{"workitem update"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -390,8 +391,8 @@ func TestConcurrentResolutionClaimsAcrossBridgeInstances(t *testing.T) {
 			t.Fatal("both resolutions did not complete")
 		}
 	}
-	if statuses[http.StatusOK] != 1 || statuses[http.StatusBadRequest] != 1 || writes.Load() != 2 {
-		t.Fatalf("statuses = %v, external writes = %d, want one resolution and two writes", statuses, writes.Load())
+	if statuses[http.StatusOK] != 1 || statuses[http.StatusBadRequest] != 1 || writes.Load() != 3 {
+		t.Fatalf("statuses = %v, external writes = %d, want one resolution and three writes", statuses, writes.Load())
 	}
 }
 
@@ -423,7 +424,7 @@ func TestGatewayAppliesConfigWithoutRestartingListener(t *testing.T) {
 		}
 		return listener, nil
 	}
-	post(t, b, "/api/bugs/config", `{"channelMode":"sdk_ws","botEnabled":true}`, http.StatusOK)
+	post(t, b, "/api/bugs/config", `{"channelMode":"sdk_ws","botEnabled":true,"groupChatMuted":false}`, http.StatusOK)
 	var handle gateway.EventHandler
 	select {
 	case handle = <-listener.handler:
@@ -448,6 +449,8 @@ func TestGatewayAppliesConfigWithoutRestartingListener(t *testing.T) {
 	send("unbound")
 	post(t, b, "/api/bugs/config", `{"allowedChatIds":["oc_bound"]}`, http.StatusOK)
 	send("explicit")
+	post(t, b, "/api/bugs/config", `{"groupChatMuted":true}`, http.StatusOK)
+	send("muted")
 
 	select {
 	case <-listener.stopped:
@@ -470,6 +473,68 @@ func TestGatewayAppliesConfigWithoutRestartingListener(t *testing.T) {
 
 func (testListener) Reply(context.Context, *gateway.HumanApprovalToken, string, string) error {
 	return errors.New("unexpected reply")
+}
+
+func TestMeeglePollingRespectsLiveIntervalAndDisable(t *testing.T) {
+	b := bridgeFixture(t)
+	var calls atomic.Int32
+	b.meegle = meegle.New("", testRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		if args[0] != "workitem" || args[1] != "query" {
+			t.Errorf("unexpected poll command %q", args)
+		}
+		calls.Add(1)
+		return []byte(`{"data":{"list":[]}}`), nil, nil
+	}))
+	type timer struct {
+		delay time.Duration
+		tick  chan time.Time
+	}
+	timers := make(chan timer)
+	b.startPoller(func(delay time.Duration) <-chan time.Time {
+		tick := make(chan time.Time)
+		select {
+		case timers <- timer{delay, tick}:
+		case <-b.ctx.Done():
+		}
+		return tick
+	})
+	next := func(delay time.Duration, wantCalls int32) chan time.Time {
+		t.Helper()
+		select {
+		case scheduled := <-timers:
+			if scheduled.delay > delay || scheduled.delay < delay-time.Second || calls.Load() != wantCalls {
+				t.Fatalf("delay = %s, queries = %d, want %s, %d", scheduled.delay, calls.Load(), delay, wantCalls)
+			}
+			return scheduled.tick
+		case <-time.After(3 * time.Second):
+			t.Fatal("poll was not scheduled")
+			return nil
+		}
+	}
+	close(next(20*time.Minute, 0))
+	stale := next(20*time.Minute, 1)
+	post(t, b, "/api/bugs/config", `{"meeglePollIntervalMinutes":0}`, http.StatusOK)
+	close(stale)
+	if _, err := b.syncMeegle(t.Context(), bug.SyncRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	post(t, b, "/api/bugs/config", `{"meeglePollIntervalMinutes":5}`, http.StatusOK)
+	close(next(5*time.Minute, 2))
+	next(5*time.Minute, 3)
+}
+
+func TestSyncConfigPatchPreservesExplicitZeroAndFalse(t *testing.T) {
+	b := bridgeFixture(t)
+	const route = "/api/bugs/config"
+	post(t, b, route, `{"meeglePollIntervalMinutes":0,"onlyAssignedToMe":false,"groupChatMuted":false}`, http.StatusOK)
+	post(t, b, route, `{"meeglePollIntervalMinutes":-1}`, http.StatusBadRequest)
+	post(t, b, route, `{"meeglePollIntervalMinutes":1441}`, http.StatusBadRequest)
+	post(t, b, route, `{"allowedChatIds":["oc_team"]}`, http.StatusOK)
+	cfg := responseAs[config.Config](t, request(t, b, http.MethodGet, route, "", http.StatusOK))
+	saved, err := config.Load()
+	if err != nil || cfg.PollInterval() != 0 || cfg.SyncOnlyAssignedToMe() || cfg.IsGroupChatMuted() || !reflect.DeepEqual(cfg, wireConfig(saved)) {
+		t.Fatalf("config = %+v, persisted = %+v, err = %v", cfg, saved, err)
+	}
 }
 
 func TestConfigAndBotToggle(t *testing.T) {

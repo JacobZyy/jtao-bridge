@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/JacobZyy/jtao-bridge/internal/boundary"
+	"github.com/JacobZyy/jtao-bridge/internal/channel/meegle"
 	"github.com/JacobZyy/jtao-bridge/internal/config"
 	"github.com/JacobZyy/jtao-bridge/internal/gateway"
 	"github.com/JacobZyy/jtao-bridge/internal/jtaocli"
@@ -35,12 +38,18 @@ type WorkItems interface {
 	Status(context.Context, string, string) (jtaocli.WorkStatus, error)
 }
 
-// Engine handles inbound cards, triage and local Solo jobs. External writes
-// are capabilities of Resolver, which is wired to the human entry points.
+type MeegleProgress interface {
+	TransitionInProgress(context.Context, *gateway.HumanApprovalToken, meegle.WorkItemRef) (bool, error)
+	CommentAdd(context.Context, *gateway.HumanApprovalToken, meegle.WorkItemRef, string) error
+}
+
+// Engine can announce a fix. Only Resolver handles human-approved resolutions.
 type Engine struct {
 	lifetime      context.Context
 	db            *store.Store
 	currentConfig func() config.Config
+	BindStory     StoryAutoBinder
+	Meegle        MeegleProgress
 	classifier    BoundaryClassifier
 	work          WorkItems
 	lockSeed      maphash.Seed
@@ -78,12 +87,15 @@ func (e *Engine) lockCard(id string) func() {
 // HandleInbound is the specialist callback for gateway.New. The gateway owns
 // allowlisting and deduplication before invoking this method.
 func (e *Engine) HandleInbound(ctx context.Context, event gateway.InboundEvent) (bool, error) {
+	cfg := e.currentConfig()
+	if cfg.IsGroupChatMuted() && event.ChatType == gateway.ChatGroup {
+		return false, nil
+	}
 	report, isBug := inboundReport(event)
 	if !isBug {
 		return false, nil
 	}
 
-	cfg := e.currentConfig()
 	project := inboundProject(cfg.Projects, event)
 	id := sha256.Sum256([]byte(event.Channel + ":" + event.MessageID))
 	card := store.BugCard{
@@ -205,9 +217,13 @@ func (e *Engine) MoveBug(ctx context.Context, req MoveRequest) (store.BugCard, e
 	default:
 		return card, fmt.Errorf("%w: cannot move to %q", ErrInvalidTransition, req.TargetColumn)
 	}
+	enteringFixing := req.TargetColumn == store.ColumnFixing && card.ColumnStatus != store.ColumnFixing
 	card.ColumnStatus = req.TargetColumn
 	if err := e.updateMutableCard(ctx, card); err != nil {
 		return card, err
+	}
+	if enteringFixing {
+		e.syncInProgress(ctx, card)
 	}
 	if strings.TrimSpace(req.Note) != "" {
 		_, err = e.db.CreateAuditLog(ctx, store.AuditLog{
@@ -219,6 +235,51 @@ func (e *Engine) MoveBug(ctx context.Context, req MoveRequest) (store.BugCard, e
 		}
 	}
 	return e.db.GetBugCard(ctx, card.ID)
+}
+
+// syncInProgress runs under the card lock after local fixing has been committed.
+// A space may require extra form fields, so a refused transition is advisory.
+func (e *Engine) syncInProgress(ctx context.Context, card store.BugCard) {
+	if e.Meegle == nil || card.MeegleProjectKey == "" || card.MeegleWorkItemID == "" {
+		return
+	}
+	project, _ := mappedProject(e.currentConfig().Projects, card, card.WorkspaceRoot)
+	item := meegle.WorkItemRef{ProjectKey: card.MeegleProjectKey, WorkItemID: card.MeegleWorkItemID, WorkflowType: project.MeegleBugType}
+	writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	detail := "already IN PROGRESS"
+	err := gateway.WithSystemInProgressTransition(item.ProjectKey, item.WorkItemID, func(token *gateway.HumanApprovalToken) error {
+		changed, err := e.Meegle.TransitionInProgress(writeCtx, token, item)
+		if err != nil || !changed {
+			return err
+		}
+		if err := e.Meegle.CommentAdd(writeCtx, token, item, meegle.StartComment); err != nil {
+			return fmt.Errorf("post Meegle start comment: %w", err)
+		}
+		detail = "transitioned to IN PROGRESS and posted start comment"
+		return nil
+	})
+	recordCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer stop()
+	var syncError string
+	if err != nil {
+		syncError = err.Error()
+		detail = syncError
+	}
+	if syncError != card.ExternalSyncError {
+		if err := e.db.SetBugFixSyncError(recordCtx, card.ID, syncError); err != nil {
+			slog.Warn("record Meegle start result", "bugId", card.ID, "error", err)
+		}
+	}
+	e.auditMeegle(recordCtx, card.ID, "transition_meegle_in_progress", "system", detail)
+}
+
+func (e *Engine) auditMeegle(ctx context.Context, id, action, actor, detail string) {
+	if _, err := e.db.CreateAuditLog(ctx, store.AuditLog{
+		Action: action, Actor: actor, BugID: id, Details: detail,
+	}); err != nil {
+		slog.Warn("record Meegle audit", "bugId", id, "action", action, "error", err)
+	}
 }
 
 func (e *Engine) updateMutableCard(ctx context.Context, card store.BugCard) error {

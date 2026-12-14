@@ -12,10 +12,12 @@ import (
 	"github.com/JacobZyy/jtao-bridge/internal/bug"
 	"github.com/JacobZyy/jtao-bridge/internal/config"
 	"github.com/JacobZyy/jtao-bridge/internal/gateway"
+	"github.com/JacobZyy/jtao-bridge/internal/store"
 )
 
 func (b *Bridge) handleOwnerCommand(ctx context.Context, adapter gateway.ChannelAdapter, event gateway.InboundEvent) (bool, error) {
-	ownerID := b.currentConfig().OwnerOpenID
+	cfg := b.currentConfig()
+	ownerID := cfg.OwnerOpenID
 	if ownerID == "" || event.SenderOpenID != ownerID {
 		return false, nil
 	}
@@ -25,6 +27,13 @@ func (b *Bridge) handleOwnerCommand(ctx context.Context, adapter gateway.Channel
 	}
 	return true, gateway.WithOwnerCommandReply(event.SenderOpenID, ownerID, event.MessageID, func(approval *gateway.HumanApprovalToken) error {
 		message := b.ownerCommandMessage(ctx, adapter, event.ChatID, command, args)
+		if event.ChatType == gateway.ChatGroup && (cfg.IsGroupChatMuted() || b.currentConfig().IsGroupChatMuted()) {
+			_, err := b.db.CreateAuditLog(ctx, store.AuditLog{
+				Action: "owner_command_" + command, Actor: ownerID, Details: event.ChatID + "\n" + message,
+			})
+			b.notify()
+			return err
+		}
 		return adapter.Reply(ctx, approval, event.MessageID, message)
 	})
 }

@@ -131,14 +131,17 @@ func (b *Bridge) resolveBug(w http.ResponseWriter, r *http.Request) {
 
 func (b *Bridge) updateConfig(w http.ResponseWriter, r *http.Request) {
 	patch, ok := readRequest[struct {
-		OwnerOpenID         *string                    `json:"ownerOpenId"`
-		AllowedChatIDs      *[]string                  `json:"allowedChatIds"`
-		ChannelMode         *config.ChannelMode        `json:"channelMode"`
-		BotEnabled          *bool                      `json:"botEnabled"`
-		AutoDispatchFix     *bool                      `json:"autoDispatchFix"`
-		Projects            *[]config.BugProjectConfig `json:"projects"`
-		RepoResolverCommand *[]string                  `json:"repoResolverCommand"`
-		WorkspaceRoots      *[]string                  `json:"workspaceRoots"`
+		OwnerOpenID               *string                    `json:"ownerOpenId"`
+		AllowedChatIDs            *[]string                  `json:"allowedChatIds"`
+		ChannelMode               *config.ChannelMode        `json:"channelMode"`
+		BotEnabled                *bool                      `json:"botEnabled"`
+		AutoDispatchFix           *bool                      `json:"autoDispatchFix"`
+		MeeglePollIntervalMinutes *int                       `json:"meeglePollIntervalMinutes"`
+		OnlyAssignedToMe          *bool                      `json:"onlyAssignedToMe"`
+		GroupChatMuted            *bool                      `json:"groupChatMuted"`
+		Projects                  *[]config.BugProjectConfig `json:"projects"`
+		RepoResolverCommand       *[]string                  `json:"repoResolverCommand"`
+		WorkspaceRoots            *[]string                  `json:"workspaceRoots"`
 	}](w, r, false)
 	if !ok {
 		return
@@ -159,6 +162,15 @@ func (b *Bridge) updateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if patch.AutoDispatchFix != nil {
 		cfg.AutoDispatchFix = *patch.AutoDispatchFix
+	}
+	if patch.MeeglePollIntervalMinutes != nil {
+		cfg.MeeglePollIntervalMinutes = patch.MeeglePollIntervalMinutes
+	}
+	if patch.OnlyAssignedToMe != nil {
+		cfg.OnlyAssignedToMe = patch.OnlyAssignedToMe
+	}
+	if patch.GroupChatMuted != nil {
+		cfg.GroupChatMuted = patch.GroupChatMuted
 	}
 	if patch.Projects != nil {
 		cfg.Projects = *patch.Projects

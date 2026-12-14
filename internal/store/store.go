@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -13,14 +14,16 @@ import (
 	"time"
 
 	"github.com/JacobZyy/jtao-bridge/internal/config"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 //go:embed schema.sql
 var schema string
 
 type Store struct {
-	db *sql.DB
+	db           *sql.DB
+	syncLockPath string
 }
 
 // Open opens a SQLite file. An empty path uses the configured database path.
@@ -62,7 +65,61 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("initialize SQLite database %q: %w", path, err)
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, syncLockPath: path + ".sync.lock"}, nil
+}
+
+// The modification time signals a reset to other processes without a write
+// transaction on the board. Use an explicit timestamp even for a new file,
+// since the filesystem's creation timestamp may have a coarser clock.
+func (s *Store) SignalMeegleSync() error {
+	now := time.Now()
+	if err := os.Chtimes(s.syncLockPath, now, now); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	f, err := os.OpenFile(s.syncLockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err == nil {
+		if err := f.Close(); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return os.Chtimes(s.syncLockPath, now, now)
+}
+
+func (s *Store) MeegleSyncSignal() time.Time {
+	if info, err := os.Stat(s.syncLockPath); err == nil {
+		return info.ModTime()
+	}
+	return time.Time{}
+}
+
+// LockMeegleSync serializes CLI, MCP and serve processes sharing this board.
+// A separate empty SQLite file gives us a crash-safe, portable advisory lock
+// without holding a write transaction on the board during network calls.
+func (s *Store) LockMeegleSync(ctx context.Context) (func(), error) {
+	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(s.syncLockPath), RawQuery: "_txlock=immediate&_pragma=busy_timeout(100)"}
+	lock, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, err
+	}
+	for ctx.Err() == nil {
+		// Keep the lock through cancellation until the sync has actually stopped.
+		tx, err := lock.Begin()
+		if err == nil {
+			return func() {
+				_ = tx.Rollback()
+				_ = lock.Close()
+			}, nil
+		}
+		var busy *sqlite.Error
+		if !errors.As(err, &busy) || busy.Code() != sqlite3.SQLITE_BUSY {
+			_ = lock.Close()
+			return nil, fmt.Errorf("lock Meegle sync: %w", err)
+		}
+	}
+	_ = lock.Close()
+	return nil, ctx.Err()
 }
 
 func initialize(ctx context.Context, db *sql.DB) error {

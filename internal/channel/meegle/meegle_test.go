@@ -55,6 +55,66 @@ func TestReadCommands(t *testing.T) {
 	}
 }
 
+func TestFindStateTransitionID(t *testing.T) {
+	const params = `{"project_key":"proj","work_item_id":"42","work_item_type":"issue","user_key":"current_login_user()"}`
+	const data = `{"state_key":"OPEN","state_name":"打开","transition":[
+		{"id":39731680,"state_key":"RESOLVED","state_name":"已解决"},
+		{"id":"t_close","state_key":"CLOSED","state_name":"已关闭"},
+		{"id":9007199254740993,"state_key":"REVIEW","state_name":"待验证"}]}`
+	for _, tc := range []struct{ key, name, id string }{
+		{"resolved", "", "39731680"}, {"", "已关闭", "t_close"}, {"REVIEW", "", "9007199254740993"}, {"OPEN", "打开", ""},
+	} {
+		client := readFixtureClient(t, readFixture{"workflow", "list-state-transitions", params, data})
+		key, id, found, err := client.FindStateTransitionID(t.Context(), WorkItemRef{ProjectKey: "proj", WorkItemID: "42"}, []string{tc.key}, []string{tc.name})
+		if err != nil || key != "OPEN" || id != tc.id || found != (tc.id != "") {
+			t.Errorf("target %+v = %q, %q, %t, %v", tc, key, id, found, err)
+		}
+	}
+}
+
+func TestCommentAdd(t *testing.T) {
+	client := readFixtureClient(t, readFixture{"comment", "add", `{"project_key":"proj","work_item_id":"42","content":"one\ntwo"}`, `null`})
+	target := gateway.ResolutionTarget{MeegleProjectKey: "proj", MeegleWorkItemID: "42"}
+	if err := gateway.WithCLIResolution(t.Context(), true, target, func(token *gateway.HumanApprovalToken) error {
+		return client.CommentAdd(t.Context(), token, WorkItemRef{ProjectKey: "proj", WorkItemID: "42"}, "one\ntwo")
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSystemTokenCannotChooseTransitionIDOrCommentText(t *testing.T) {
+	ctx := t.Context()
+	item := WorkItemRef{ProjectKey: "proj", WorkItemID: "42"}
+	var calls []string
+	client := New("", runnerFunc(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		calls = append(calls, args[1])
+		if args[1] == "list-state-transitions" {
+			return []byte(`{"data":{"state_key":"OPEN","transition":[{"id":"91","state_key":"RESOLVED","state_name":"处理中"}]}}`), nil, nil
+		}
+		return []byte(`{"data":null}`), nil, nil
+	}))
+	err := gateway.WithSystemInProgressTransition(item.ProjectKey, item.WorkItemID, func(token *gateway.HumanApprovalToken) error {
+		for _, err := range []error{
+			client.TransitionState(ctx, token, item, "91"),
+			client.Transition(ctx, token, NodeTransitionRequest{WorkItemRef: item, NodeID: "finish", Action: "confirm"}),
+			client.Update(ctx, token, item, []FieldUpdate{{FieldKey: "field", FieldValue: "value"}}),
+			client.CommentAdd(ctx, token, item, "已解决：done"),
+			client.CommentAdd(ctx, token, WorkItemRef{ProjectKey: "other", WorkItemID: "42"}, StartComment),
+		} {
+			if !errors.Is(err, gateway.ErrHumanApprovalRequired) {
+				t.Fatalf("system token allowed an unrelated write: %v", err)
+			}
+		}
+		if changed, err := client.TransitionInProgress(ctx, token, item); changed || err == nil {
+			t.Fatalf("accepted a conflicting terminal state: %t, %v", changed, err)
+		}
+		return nil
+	})
+	if err != nil || !slices.Equal(calls, []string{"list-state-transitions"}) {
+		t.Fatalf("system token issued unexpected commands %v, %v", calls, err)
+	}
+}
+
 func TestWriteCommandsRequireApprovalAndSerializeParameters(t *testing.T) {
 	ctx := context.Background()
 	item := WorkItemRef{ProjectKey: "proj", WorkItemID: "42"}
@@ -80,6 +140,7 @@ func TestWriteCommandsRequireApprovalAndSerializeParameters(t *testing.T) {
 		client.TransitionState(ctx, nil, item, "resolved"),
 		client.Transition(ctx, nil, node),
 		client.Update(ctx, nil, item, fields),
+		client.CommentAdd(ctx, nil, item, StartComment),
 	} {
 		if !errors.Is(err, gateway.ErrHumanApprovalRequired) {
 			t.Fatalf("unauthorized write got %v", err)

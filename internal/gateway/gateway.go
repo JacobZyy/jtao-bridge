@@ -64,7 +64,8 @@ type Gateway struct {
 }
 
 func New(cfg config.Config, events EventStore, specialist BugSpecialist) *Gateway {
-	snapshot := config.Config{OwnerOpenID: cfg.OwnerOpenID, AllowedChatIDs: cfg.EffectiveAllowedChatIDs()}
+	muted := cfg.IsGroupChatMuted()
+	snapshot := config.Config{OwnerOpenID: cfg.OwnerOpenID, AllowedChatIDs: cfg.EffectiveAllowedChatIDs(), GroupChatMuted: &muted}
 	return NewWithConfig(func() config.Config { return snapshot }, events, specialist)
 }
 
@@ -141,7 +142,7 @@ func (g *Gateway) accepts(event InboundEvent) bool {
 				return true
 			}
 		}
-		return slices.Contains(cfg.EffectiveAllowedChatIDs(), event.ChatID) &&
+		return !cfg.IsGroupChatMuted() && slices.Contains(cfg.EffectiveAllowedChatIDs(), event.ChatID) &&
 			(slices.Contains(event.MentionOpenIDs, cfg.OwnerOpenID) || (fromOwner && len(event.MentionOpenIDs) > 0))
 	case ChatDirect:
 		return fromOwner

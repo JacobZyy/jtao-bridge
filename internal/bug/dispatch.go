@@ -117,6 +117,8 @@ func (e *Engine) dispatch(ctx context.Context, card store.BugCard, project confi
 		defer e.runs.Done()
 		e.runSolo(link, jtaocli.SoloOptions{BaseRef: project.TargetBranch, DeliveryMode: mode})
 	}()
+	// Launch Solo independently of Meegle availability.
+	e.syncInProgress(ctx, card)
 	return e.db.GetBugCard(ctx, card.ID)
 }
 

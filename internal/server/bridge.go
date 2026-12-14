@@ -42,12 +42,15 @@ type Bridge struct {
 	mu          sync.Mutex
 	lark        LarkHealth
 	changed     chan struct{}
+	nextPollAt  time.Time
 	authMu      sync.Mutex
 	auth        MeegleHealth
 	authChecked time.Time
 
 	reconcilerOnce sync.Once
-	reconciler     sync.WaitGroup
+	pollerOnce     sync.Once
+	syncMu         sync.Mutex
+	background     sync.WaitGroup
 }
 
 func Open(ctx context.Context) (*Bridge, error) {
@@ -72,6 +75,8 @@ func newBridge(ctx context.Context, db *store.Store, cfg config.Config) *Bridge 
 	}
 	b.config.Store(&cfg)
 	b.engine = bug.New(ctx, db, b.currentConfig, nil, nil)
+	b.engine.BindStory = b.autoBindStory
+	b.engine.Meegle = b.meegle
 	return b
 }
 
@@ -84,7 +89,7 @@ func (b *Bridge) Close() error {
 	if botDone != nil {
 		<-botDone
 	}
-	b.reconciler.Wait()
+	b.background.Wait()
 	b.WaitForRuns()
 	return b.db.Close()
 }
@@ -95,9 +100,9 @@ func (b *Bridge) WaitForRuns() {
 
 func (b *Bridge) StartReconciler() {
 	b.reconcilerOnce.Do(func() {
-		b.reconciler.Add(1)
+		b.background.Add(1)
 		go func() {
-			defer b.reconciler.Done()
+			defer b.background.Done()
 			b.engine.RunReconciler(b.ctx, 0, func(changed bool, err error) {
 				if changed {
 					b.notify()
@@ -125,7 +130,14 @@ func (b *Bridge) saveConfig(cfg config.Config) (<-chan struct{}, error) {
 // applyConfig runs under configMu after persistence succeeds.
 func (b *Bridge) applyConfig(cfg config.Config, credentialsChanged bool) <-chan struct{} {
 	previous := b.currentConfig()
+	b.mu.Lock()
 	b.config.Store(&cfg)
+	// A patch supplying the interval replaces its pointer, even when the
+	// submitted value is the same as the current one.
+	if previous.MeeglePollIntervalMinutes != cfg.MeeglePollIntervalMinutes {
+		b.schedulePollLocked(time.Now())
+	}
+	b.mu.Unlock()
 	var stopped <-chan struct{}
 	if credentialsChanged || cfg.BotEnabled != previous.BotEnabled || cfg.ChannelMode != previous.ChannelMode {
 		if b.serving {

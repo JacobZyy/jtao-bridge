@@ -14,10 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/JacobZyy/jtao-bridge/internal/bug"
 	"github.com/JacobZyy/jtao-bridge/internal/channel/meegle"
 	"github.com/JacobZyy/jtao-bridge/internal/config"
 	"github.com/JacobZyy/jtao-bridge/internal/gateway"
 	"github.com/JacobZyy/jtao-bridge/internal/resolver"
+	"github.com/JacobZyy/jtao-bridge/internal/store"
 )
 
 const (
@@ -73,6 +75,10 @@ func bindMeegle(t *testing.T) *meegle.Client {
 func repoResolverFixture(t *testing.T, b *Bridge, repos ...resolver.ResolvedRepo) string {
 	t.Helper()
 	dir := t.TempDir()
+	// Only run the absolute fixture executable. Do not read the user's workspace
+	// registry or launch a real Codex verifier during sync.
+	t.Setenv("HOME", dir)
+	t.Setenv("PATH", dir)
 	input, output := filepath.Join(dir, "input.json"), filepath.Join(dir, "output.json")
 	data, err := json.Marshal(resolver.ResolveOutput{Repos: repos})
 	if err != nil {
@@ -94,6 +100,93 @@ func repoResolverFixture(t *testing.T, b *Bridge, repos ...resolver.ResolvedRepo
 		t.Fatal(saveErr)
 	}
 	return input
+}
+
+func TestSyncAutoBindsLinkedStoryAndReusesWorkspace(t *testing.T) {
+	b := bridgeFixture(t)
+	root := t.TempDir()
+	workspace := filepath.Join(root, "web")
+	if err := os.MkdirAll(filepath.Join(workspace, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	post(t, b, "/api/bugs/config", fmt.Sprintf(`{"projects":[],"workspaceRoots":[%q]}`, root), http.StatusOK)
+	input := repoResolverFixture(t, b, resolver.ResolvedRepo{Name: "web", Branch: "release/42", RepoRole: config.RepoRoleFrontend})
+	var calls []string
+	b.meegle = meegle.New("", testRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		cmd := strings.Join(args[:2], " ")
+		calls = append(calls, cmd)
+		switch cmd {
+		case "project search":
+			return []byte(`{"data":{"projects":[{"project_key":"frontend","simple_name":"product","name":"Product"}]}}`), nil, nil
+		case "workitem query":
+			return []byte(`{"data":{"list":[
+				{"work_item_id":11,"name":"Broken page","_field_linked_story":42},
+				{"work_item_id":12,"name":"Broken button","_field_linked_story":42}
+			]}}`), nil, nil
+		case "workitem get":
+			return []byte(checkoutStoryJSON), nil, nil
+		}
+		return nil, nil, fmt.Errorf("unexpected command %q", args)
+	}))
+	summary, err := b.syncMeegle(t.Context(), bug.SyncRequest{})
+	if err != nil || len(summary.Errors) != 0 || summary.Projects != 1 || summary.Created != 2 ||
+		!slices.Equal(calls, []string{"project search", "workitem query", "workitem get"}) {
+		t.Fatalf("sync = %+v, %v, calls = %v", summary, err, calls)
+	}
+	data, err := os.ReadFile(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var request resolver.ResolveInput
+	if err := json.Unmarshal(data, &request); err != nil || request.MeegleStoryID != "42" ||
+		request.MeegleStoryName != "Checkout story" || request.MeegleStoryURL != checkoutStoryURL {
+		t.Fatalf("resolver request = %+v, %v", request, err)
+	}
+	saved, err := config.Load()
+	if err != nil || len(saved.Projects) != 1 || len(saved.EffectiveAllowedChatIDs()) != 0 {
+		t.Fatalf("saved config = %+v, %v", saved, err)
+	}
+	project := saved.Projects[0]
+	if !project.Enabled || project.MeegleProjectKey != "frontend" || project.MeegleStoryID != "42" ||
+		project.WorkspaceRoot != workspace || project.TargetBranch != "release/42" || len(project.BoundRepos) != 1 {
+		t.Fatalf("saved project = %+v", project)
+	}
+	cards, err := b.ListBugs(t.Context())
+	if err != nil || len(cards) != 2 {
+		t.Fatalf("cards = %+v, %v", cards, err)
+	}
+	for _, card := range cards {
+		if card.WorkspaceRoot != workspace || card.BoundaryVerdict != store.BoundaryNeedsHuman {
+			t.Errorf("unmapped or untriaged card = %+v", card)
+		}
+	}
+}
+
+func TestAutomaticBindingRespectsManualChangesDuringResolution(t *testing.T) {
+	b := bridgeFixture(t)
+	story := (meegle.ProjectInfo{ProjectKey: "frontend"}).Story("42", "Checkout")
+	pending := bindingOptions{automatic: true, repos: []config.BoundRepo{{
+		Name: "auto", WorkspaceRoot: t.TempDir(), Branch: "auto", RepoRole: config.RepoRoleFrontend,
+	}}}
+	manual, err := b.saveBinding(t.Context(), story, bindingOptions{workspaceRoot: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := b.saveBinding(t.Context(), story, pending)
+	if err != nil || got.WorkspaceRoot != manual.WorkspaceRoot || got.TargetBranch != manual.TargetBranch {
+		t.Fatalf("manual workspace replaced = %+v, %v", got, err)
+	}
+	if _, err := b.UnbindProject(t.Context(), UnbindRequest{ProjectID: manual.ID}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = b.saveBinding(t.Context(), story, pending)
+	if err != nil || got.WorkspaceRoot != "" {
+		t.Fatalf("disabled workspace selected = %+v, %v", got, err)
+	}
+	saved, err := config.Load()
+	if err != nil || len(saved.Projects) != 2 || saved.Projects[1].Enabled || saved.Projects[1].WorkspaceRoot != manual.WorkspaceRoot {
+		t.Fatalf("disabled mapping changed = %+v, %v", saved.Projects, err)
+	}
 }
 
 func TestRepoResolverFixtureProcess(t *testing.T) {
@@ -271,6 +364,7 @@ func (a *ownerCommandAdapter) Reply(_ context.Context, token *gateway.HumanAppro
 
 func TestOwnerProjectCommands(t *testing.T) {
 	b := bridgeFixture(t)
+	post(t, b, "/api/bugs/config", `{"groupChatMuted":false}`, http.StatusOK)
 	b.meegle = bindMeegle(t)
 	repoResolverFixture(t, b, resolver.ResolvedRepo{Name: "web", RepoRole: config.RepoRoleFrontend, Branch: "release/42", LocalPath: t.TempDir()})
 	adapter := &ownerCommandAdapter{testListener: testListener{started: make(chan struct{}), stopped: make(chan struct{}), handler: make(chan gateway.EventHandler, 1)}}
@@ -322,5 +416,32 @@ func TestOwnerProjectCommands(t *testing.T) {
 	send("om_id_new_chat", "oc_other", "ou_owner", "/bind 42", "Checkout story", "1 unchanged")
 	if slices.Contains(b.currentConfig().EffectiveAllowedChatIDs(), "oc_flow") {
 		t.Fatal("unbound chat is still allowed")
+	}
+}
+
+func TestMutedOwnerCommandsAreAuditedAndDirectRepliesStillWork(t *testing.T) {
+	b := bridgeFixture(t)
+	adapter := &ownerCommandAdapter{}
+	event := gateway.InboundEvent{
+		ChatType: gateway.ChatGroup, ChatID: "oc_flow", MessageID: "group",
+		SenderOpenID: "ou_owner", Content: "/status",
+	}
+	changes := b.changes()
+	if handled, err := b.handleOwnerCommand(t.Context(), adapter, event); !handled || err != nil || len(adapter.replies) != 0 {
+		t.Fatalf("muted command = %t, %v, replies = %v", handled, err, adapter.replies)
+	}
+	log, err := b.db.LatestAuditLog(t.Context(), "owner_command_status")
+	if err != nil || log.Actor != event.SenderOpenID || !strings.Contains(log.Details, "Use /bind") {
+		t.Fatalf("command audit = %+v, %v", log, err)
+	}
+	select {
+	case <-changes:
+	default:
+		t.Fatal("muted command did not notify the SSE listener")
+	}
+	event.ChatType, event.MessageID = gateway.ChatDirect, "direct"
+	if handled, err := b.handleOwnerCommand(t.Context(), adapter, event); !handled || err != nil ||
+		len(adapter.replies) != 1 || !strings.HasPrefix(adapter.replies[0], "direct Use /bind") {
+		t.Fatalf("direct command = %t, %v, replies = %v", handled, err, adapter.replies)
 	}
 }

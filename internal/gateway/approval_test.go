@@ -41,6 +41,8 @@ func TestResolutionApprovalScopesWritesAndPreventsReplay(t *testing.T) {
 		captured = token
 		requireDenied(t, token.AuthorizeMeegleTransition("different-project", "42"))
 		requireDenied(t, token.AuthorizeMeegleUpdate("proj", "43"))
+		requireDenied(t, token.AuthorizeMeegleComment("proj", "43"))
+		requireDenied(t, token.AuthorizeMeegleInProgress("proj", "42"))
 		requireDenied(t, token.AuthorizeFeishuReply("om_other"))
 		copied := *token
 		if err := token.AuthorizeMeegleTransition("proj", "42"); err != nil {
@@ -51,6 +53,10 @@ func TestResolutionApprovalScopesWritesAndPreventsReplay(t *testing.T) {
 			t.Fatal(err)
 		}
 		requireDenied(t, copied.AuthorizeMeegleUpdate("proj", "42"))
+		if err := token.AuthorizeMeegleComment("proj", "42"); err != nil {
+			t.Fatal(err)
+		}
+		requireDenied(t, copied.AuthorizeMeegleComment("proj", "42"))
 		if err := token.AuthorizeFeishuReply("om_message"); err != nil {
 			t.Fatal(err)
 		}
@@ -61,6 +67,42 @@ func TestResolutionApprovalScopesWritesAndPreventsReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireDenied(t, captured.AuthorizeFeishuReply("om_message"))
+}
+
+func TestSystemApprovalOnlyAllowsStartingOneMeegleItem(t *testing.T) {
+	for _, target := range [][2]string{{"", "42"}, {"project", " "}} {
+		requireDenied(t, gateway.WithSystemInProgressTransition(target[0], target[1], func(*gateway.HumanApprovalToken) error {
+			t.Fatal("issued a system token without a specific target")
+			return nil
+		}))
+	}
+	var captured *gateway.HumanApprovalToken
+	err := gateway.WithSystemInProgressTransition("project", "42", func(token *gateway.HumanApprovalToken) error {
+		captured = token
+		requireDenied(t, token.AuthorizeResolution(gateway.ResolutionTarget{
+			BugID: "bug", MeegleProjectKey: "project", MeegleWorkItemID: "42",
+		}))
+		requireDenied(t, token.AuthorizeFeishuReply("42"))
+		requireDenied(t, token.AuthorizeMeegleUpdate("project", "42"))
+		requireDenied(t, token.AuthorizeMeegleTransition("project", "42"))
+		requireDenied(t, token.AuthorizeMeegleInProgress("other", "42"))
+		requireDenied(t, token.AuthorizeMeegleComment("project", "43"))
+		requireDenied(t, token.AuthorizeMeegleComment("other", "42"))
+		if err := token.AuthorizeMeegleInProgress("project", "42"); err != nil {
+			return err
+		}
+		if err := token.AuthorizeMeegleComment("project", "42"); err != nil {
+			return err
+		}
+		copied := *token
+		requireDenied(t, copied.AuthorizeMeegleInProgress("project", "42"))
+		requireDenied(t, copied.AuthorizeMeegleComment("project", "42"))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireDenied(t, captured.AuthorizeMeegleComment("project", "42"))
 }
 
 func TestResolutionApprovalExpiresWithUnusedWrites(t *testing.T) {
@@ -103,6 +145,7 @@ func TestOwnerCommandReplyIsScopedToOneMessage(t *testing.T) {
 		captured = token
 		requireDenied(t, token.AuthorizeMeegleTransition("project", "42"))
 		requireDenied(t, token.AuthorizeMeegleUpdate("project", "42"))
+		requireDenied(t, token.AuthorizeMeegleComment("project", "42"))
 		requireDenied(t, token.AuthorizeResolution(gateway.ResolutionTarget{BugID: "bug", ReplyMessageID: "om_command"}))
 		requireDenied(t, token.AuthorizeFeishuReply("om_other"))
 		if err := token.AuthorizeFeishuReply("om_command"); err != nil {

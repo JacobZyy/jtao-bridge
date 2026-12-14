@@ -31,8 +31,9 @@ func (b *Bridge) Serve(addr string, stdout io.Writer) error {
 	b.configMu.Lock()
 	b.serving = true
 	b.restartBot(b.currentConfig())
-	b.configMu.Unlock()
 	b.StartReconciler()
+	b.StartPoller()
+	b.configMu.Unlock()
 
 	handler := b.Handler()
 	server := &http.Server{

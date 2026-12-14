@@ -1,17 +1,14 @@
 package bug
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/JacobZyy/jtao-bridge/internal/channel/meegle"
-	"github.com/JacobZyy/jtao-bridge/internal/config"
 	"github.com/JacobZyy/jtao-bridge/internal/gateway"
 	"github.com/JacobZyy/jtao-bridge/internal/store"
 )
@@ -20,10 +17,11 @@ var ErrInvalidResolution = errors.New("invalid bug resolution")
 var ErrResolutionSyncFailed = errors.New("bug resolved locally with an external sync failure")
 
 type MeegleResolution interface {
-	ListStateTransitions(context.Context, meegle.StateTransitionsRequest) (json.RawMessage, error)
+	FindStateTransitionID(context.Context, meegle.WorkItemRef, []string, []string) (string, string, bool, error)
 	TransitionState(context.Context, *gateway.HumanApprovalToken, meegle.WorkItemRef, string) error
 	Transition(context.Context, *gateway.HumanApprovalToken, meegle.NodeTransitionRequest) error
 	Update(context.Context, *gateway.HumanApprovalToken, meegle.WorkItemRef, []meegle.FieldUpdate) error
+	CommentAdd(context.Context, *gateway.HumanApprovalToken, meegle.WorkItemRef, string) error
 }
 
 type ChatReply interface {
@@ -95,33 +93,16 @@ func (r *Resolver) ResolveBug(ctx context.Context, req ResolveRequest, approval 
 	if err != nil {
 		return card, err
 	}
-	if _, running := e.activeRuns.Load(card.ID); running {
-		return card, fmt.Errorf("%w: the linked Solo fix is still running", ErrInvalidResolution)
-	}
 	if err := approval.AuthorizeResolution(target); err != nil {
 		return card, err
 	}
 
-	var project config.BugProjectConfig
-	transitionID := strings.TrimSpace(req.TransitionID)
-	if target.MeegleWorkItemID != "" {
-		var ok bool
-		project, ok = mappedProject(e.currentConfig().Projects, card, card.WorkspaceRoot)
-		if !ok || strings.TrimSpace(project.MeegleResolveFieldKey) == "" || r.meegle == nil {
-			return card, fmt.Errorf("%w: configure the Meegle project and its resolution field", ErrInvalidResolution)
-		}
-		if transitionID == "node:" {
-			return card, fmt.Errorf("%w: specify the Meegle node ID", ErrInvalidResolution)
-		}
-		if transitionID == "" {
-			transitionID, err = r.findStateTransition(ctx, target, project.MeegleBugType)
-			if err != nil {
-				return card, err
-			}
-		}
-	}
 	if target.ReplyMessageID != "" && r.chat == nil {
 		return card, fmt.Errorf("%w: a Feishu reply adapter is required", ErrInvalidResolution)
+	}
+	plan, err := r.prepareMeegleResolution(ctx, card, req.TransitionID)
+	if err != nil {
+		return card, err
 	}
 
 	if err := e.db.StartBugResolution(ctx, card.ID); err != nil {
@@ -131,17 +112,34 @@ func (r *Resolver) ResolveBug(ctx context.Context, req ResolveRequest, approval 
 		return card, err
 	}
 	reason := strings.TrimSpace(req.ResolutionReason)
-	syncErr := r.writeResolution(ctx, approval, target, project.MeegleResolveFieldKey, transitionID, reason)
+	var syncErr, commentErr error
+	if plan.item.WorkItemID != "" {
+		syncErr = r.writeMeegleResolution(ctx, approval, plan, reason)
+		if syncErr == nil {
+			if err := r.meegle.CommentAdd(ctx, approval, plan.item, "已解决："+reason); err != nil {
+				commentErr = fmt.Errorf("post Meegle resolution comment: %w", err)
+			}
+		}
+	}
+	// A comment failure does not prevent an independently approved chat reply.
+	if syncErr == nil && target.ReplyMessageID != "" {
+		if err := r.chat.Reply(ctx, approval, target.ReplyMessageID, "Resolved\n"+reason); err != nil {
+			syncErr = fmt.Errorf("reply to Feishu message: %w", err)
+		}
+	}
 	card.ColumnStatus = store.ColumnResolved
 	card.ResolutionReasonFinal = reason
 	card.ExternalSyncStatus = store.SyncSynced
 	card.ExternalSyncError = ""
-	if syncErr != nil {
+	if externalErr := errors.Join(syncErr, commentErr); externalErr != nil {
 		card.ExternalSyncStatus = store.SyncFailed
-		card.ExternalSyncError = syncErr.Error()
+		card.ExternalSyncError = externalErr.Error()
 	}
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	if commentErr != nil {
+		e.auditMeegle(finishCtx, card.ID, "comment_meegle_resolved", e.currentConfig().OwnerOpenID, commentErr.Error())
+	}
 	if err := e.db.FinishBugResolution(finishCtx, card); err != nil {
 		return card, errors.Join(syncErr, fmt.Errorf("record resolution result: %w", err))
 	}
@@ -152,101 +150,71 @@ func (r *Resolver) ResolveBug(ctx context.Context, req ResolveRequest, approval 
 	return updated, errors.Join(syncErr, err)
 }
 
-func (r *Resolver) writeResolution(ctx context.Context, approval *gateway.HumanApprovalToken, target gateway.ResolutionTarget, fieldKey, transitionID, reason string) error {
-	if target.MeegleWorkItemID != "" {
-		item := meegle.WorkItemRef{ProjectKey: target.MeegleProjectKey, WorkItemID: target.MeegleWorkItemID}
-		fields := []meegle.FieldUpdate{{FieldKey: fieldKey, FieldValue: reason}}
-		// Populate the resolution reason before a transition that may require it.
-		if err := r.meegle.Update(ctx, approval, item, fields); err != nil {
+type meegleResolutionPlan struct {
+	item         meegle.WorkItemRef
+	fieldKey     string
+	transitionID string
+	nodeID       string
+}
+
+// Discovery is read-only. Keep the card open if the requested transition
+// cannot be identified, before claiming resolution or performing any writes.
+func (r *Resolver) prepareMeegleResolution(ctx context.Context, card store.BugCard, requestedID string) (meegleResolutionPlan, error) {
+	var plan meegleResolutionPlan
+	if card.MeegleWorkItemID == "" {
+		return plan, nil
+	}
+	if r.meegle == nil {
+		return plan, fmt.Errorf("%w: a Meegle adapter is required", ErrInvalidResolution)
+	}
+	project, _ := mappedProject(r.engine.currentConfig().Projects, card, card.WorkspaceRoot)
+	plan.item = meegle.WorkItemRef{ProjectKey: card.MeegleProjectKey, WorkItemID: card.MeegleWorkItemID, WorkflowType: project.MeegleBugType}
+	plan.fieldKey = strings.TrimSpace(project.MeegleResolveFieldKey)
+	requestedID = strings.TrimSpace(requestedID)
+	if node, ok := strings.CutPrefix(requestedID, "node:"); ok {
+		if node == "" {
+			return plan, fmt.Errorf("%w: specify the Meegle node ID", ErrInvalidResolution)
+		}
+		plan.nodeID = node
+		return plan, nil
+	}
+	if requestedID != "" {
+		plan.transitionID = requestedID
+		return plan, nil
+	}
+	current, id, found, err := r.meegle.FindStateTransitionID(ctx, plan.item, []string{"RESOLVED"}, []string{"已解决"})
+	if err != nil {
+		return plan, fmt.Errorf("discover Meegle RESOLVED transition: %w", err)
+	}
+	if strings.EqualFold(strings.TrimSpace(current), "RESOLVED") || strings.TrimSpace(current) == "已解决" {
+		return plan, nil
+	}
+	if !found || id == "" {
+		return plan, fmt.Errorf("%w: no unique RESOLVED transition for Meegle work item %s, supply transitionId or node:<ID>", ErrInvalidResolution, card.MeegleWorkItemID)
+	}
+	plan.transitionID = id
+	return plan, nil
+}
+
+func (r *Resolver) writeMeegleResolution(ctx context.Context, approval *gateway.HumanApprovalToken, plan meegleResolutionPlan, reason string) error {
+	if plan.fieldKey != "" {
+		// Populate the reason before a transition that may require it.
+		fields := []meegle.FieldUpdate{{FieldKey: plan.fieldKey, FieldValue: reason}}
+		if err := r.meegle.Update(ctx, approval, plan.item, fields); err != nil {
 			return fmt.Errorf("backfill Meegle resolution reason: %w", err)
 		}
-		var err error
-		if node, ok := strings.CutPrefix(transitionID, "node:"); ok {
-			err = r.meegle.Transition(ctx, approval, meegle.NodeTransitionRequest{WorkItemRef: item, NodeID: node, Action: "confirm"})
-		} else {
-			err = r.meegle.TransitionState(ctx, approval, item, transitionID)
-		}
-		if err != nil {
-			return fmt.Errorf("transition Meegle work item: %w", err)
-		}
 	}
-	if target.ReplyMessageID != "" {
-		if err := r.chat.Reply(ctx, approval, target.ReplyMessageID, "Resolved\n"+reason); err != nil {
-			return fmt.Errorf("reply to Feishu message: %w", err)
-		}
+	var err error
+	switch {
+	case plan.nodeID != "":
+		err = r.meegle.Transition(ctx, approval, meegle.NodeTransitionRequest{WorkItemRef: plan.item, NodeID: plan.nodeID, Action: "confirm"})
+	case plan.transitionID != "":
+		err = r.meegle.TransitionState(ctx, approval, plan.item, plan.transitionID)
+	default:
+		return nil // Already RESOLVED.
+	}
+	if err != nil {
+		return fmt.Errorf("transition Meegle work item: %w", err)
 	}
 	return nil
-}
-
-type stateTransition struct {
-	ID           json.RawMessage `json:"transition_id"`
-	ToStatusName string          `json:"to_status_name"`
-	StatusName   string          `json:"status_name"`
-	ToStatus     struct {
-		Name  string `json:"name"`
-		Label string `json:"label"`
-		Key   string `json:"key"`
-	} `json:"to_status"`
-}
-
-func (r *Resolver) findStateTransition(ctx context.Context, target gateway.ResolutionTarget, workItemType string) (string, error) {
-	data, err := r.meegle.ListStateTransitions(ctx, meegle.StateTransitionsRequest{
-		WorkItemRef:  meegle.WorkItemRef{ProjectKey: target.MeegleProjectKey, WorkItemID: target.MeegleWorkItemID},
-		WorkItemType: workItemType, UserKey: "current_login_user()",
-	})
-	if err != nil {
-		return "", fmt.Errorf("discover Meegle resolution transition: %w", err)
-	}
-	var candidates []stateTransition
-	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("[")) {
-		err = json.Unmarshal(data, &candidates)
-	} else {
-		var response struct {
-			List        []stateTransition `json:"list"`
-			Transitions []stateTransition `json:"transitions"`
-		}
-		err = json.Unmarshal(data, &response)
-		candidates = append(response.List, response.Transitions...)
-	}
-	if err != nil {
-		return "", fmt.Errorf("decode Meegle state transitions: %w", err)
-	}
-	matches := map[string]bool{}
-	for _, transition := range candidates {
-		if id := transitionIDValue(transition.ID); id != "" && transition.isResolution() {
-			matches[id] = true
-		}
-	}
-	if len(matches) == 1 {
-		for id := range matches {
-			return id, nil
-		}
-	}
-	return "", fmt.Errorf("%w: Meegle returned %d resolution transitions, supply transitionId or node:<ID>", ErrInvalidResolution, len(matches))
-}
-
-func transitionIDValue(raw json.RawMessage) string {
-	var id string
-	if err := json.Unmarshal(raw, &id); err == nil {
-		return strings.TrimSpace(id)
-	}
-	var number json.Number
-	if err := json.Unmarshal(raw, &number); err == nil {
-		return number.String()
-	}
-	return ""
-}
-
-func (candidate stateTransition) isResolution() bool {
-	for _, label := range []string{candidate.ToStatusName, candidate.ToStatus.Name, candidate.ToStatus.Label, candidate.StatusName, candidate.ToStatus.Key} {
-		switch strings.ToLower(strings.TrimSpace(label)) {
-		case "":
-			continue
-		case "resolved", "closed", "已解决", "已关闭":
-			return true
-		default:
-			return false
-		}
-	}
-	return false
 }

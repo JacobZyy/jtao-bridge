@@ -206,6 +206,14 @@ func (s *Store) UpdateMutableBugCard(ctx context.Context, card BugCard) error {
 		append(cardArgs(card), time.Now().UTC(), card.ID, ColumnResolved, SyncInProgress)...)
 }
 
+// SetBugFixSyncError only updates the warning. Another process may have
+// refreshed the card or claimed resolution during the Meegle call.
+func (s *Store) SetBugFixSyncError(ctx context.Context, id, detail string) error {
+	return s.execExisting(ctx, `UPDATE bug_cards SET external_sync_error = ?, updated_at = ?
+        WHERE id = ? AND column_status = ? AND external_sync_status <> ?`,
+		detail, time.Now().UTC(), id, ColumnFixing, SyncInProgress)
+}
+
 // StartBugResolution claims a card before an approved write can reach Meegle or Feishu.
 func (s *Store) StartBugResolution(ctx context.Context, id string) error {
 	return s.execExisting(ctx, `UPDATE bug_cards SET external_sync_status = ?, external_sync_error = '', updated_at = ?

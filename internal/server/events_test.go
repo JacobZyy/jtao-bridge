@@ -129,7 +129,8 @@ func TestServePrintsBoundLoopbackURL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	if snapshot := readSnapshot(t, bufio.NewReader(resp.Body)); snapshot.Counts.Total != 0 {
+	if snapshot := readSnapshot(t, bufio.NewReader(resp.Body)); snapshot.Counts.Total != 0 ||
+		snapshot.Health.Meegle.PollIntervalMinutes != 20 || snapshot.Health.Meegle.NextPollAt == "" {
 		t.Fatalf("snapshot = %+v", snapshot)
 	}
 	req, err := http.NewRequest(http.MethodGet, matches[1]+"/api/health", nil)

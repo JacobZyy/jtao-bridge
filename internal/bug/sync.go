@@ -203,7 +203,7 @@ func (e *Engine) syncMeegleBug(ctx context.Context, project config.BugProjectCon
 }
 
 func (e *Engine) resolveFromUpstream(ctx context.Context, card store.BugCard, key, name string, summary *SyncSummary) error {
-	if card.ColumnStatus == store.ColumnResolved || card.ExternalSyncStatus == store.SyncInProgress {
+	if card.ExternalSyncStatus == store.SyncInProgress || (card.ColumnStatus == store.ColumnResolved && card.ExternalSyncStatus != store.SyncFailed) {
 		return nil
 	}
 	unlock := e.lockCard(card.ID)
@@ -240,7 +240,8 @@ func (e *Engine) reconcileMissingBugs(ctx context.Context, source MeegleBugs, se
 		}
 		seenIDs, queried := seenByProject[card.MeegleProjectKey]
 		if (!queried && !allProjects) || card.MeegleProjectKey == "" || card.MeegleWorkItemID == "" ||
-			card.ColumnStatus == store.ColumnResolved || card.ExternalSyncStatus == store.SyncInProgress || seenIDs[card.MeegleWorkItemID] {
+			(card.ColumnStatus == store.ColumnResolved && card.ExternalSyncStatus != store.SyncFailed) ||
+			card.ExternalSyncStatus == store.SyncInProgress || seenIDs[card.MeegleWorkItemID] {
 			continue
 		}
 		ref := meegle.WorkItemRef{ProjectKey: card.MeegleProjectKey, WorkItemID: card.MeegleWorkItemID}
@@ -276,6 +277,9 @@ func (e *Engine) reconcileMissingBugs(ctx context.Context, source MeegleBugs, se
 func (e *Engine) reconcileSnapshot(ctx context.Context, card store.BugCard, me meegle.UserInfo, snapshot meegle.BugSnapshot, summary *SyncSummary) error {
 	if meegle.IsTerminalStatus(snapshot.StatusKey, snapshot.StatusName) {
 		return e.resolveFromUpstream(ctx, card, snapshot.StatusKey, snapshot.StatusName, summary)
+	}
+	if card.ColumnStatus == store.ColumnResolved {
+		return nil
 	}
 	reason := reassignmentReason(me, snapshot)
 	if reason == "" {

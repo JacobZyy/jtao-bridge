@@ -470,3 +470,56 @@ func TestSyncMissingStatusFailureAndConcurrentResolution(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncClearsResolvedSyncFailedWhenUpstreamTerminal(t *testing.T) {
+	engine, cfg := engineFixture(t, false, nil, nil)
+	project := cfg.Projects[0]
+	for _, card := range []store.BugCard{
+		{
+			ID:                    "resolved-upstream",
+			Title:                 "Already resolved in Meegle",
+			SourceType:            store.SourceMeegle,
+			ColumnStatus:          store.ColumnResolved,
+			MeegleProjectKey:      project.MeegleProjectKey,
+			MeegleWorkItemID:      "101",
+			ExternalSyncStatus:    store.SyncFailed,
+			ExternalSyncError:     "ErrFieldRequired",
+			ResolutionReasonFinal: "Root cause fixed",
+		},
+		{
+			ID:                    "still-open-upstream",
+			Title:                 "Still open in Meegle",
+			SourceType:            store.SourceMeegle,
+			ColumnStatus:          store.ColumnResolved,
+			MeegleProjectKey:      project.MeegleProjectKey,
+			MeegleWorkItemID:      "102",
+			ExternalSyncStatus:    store.SyncFailed,
+			ExternalSyncError:     "ErrFieldRequired",
+			ResolutionReasonFinal: "Pending retry",
+		},
+	} {
+		if err := engine.db.CreateBugCard(t.Context(), card); err != nil {
+			t.Fatal(err)
+		}
+	}
+	source := &statusSource{status: func(_ context.Context, item meegle.WorkItemRef) (string, string, error) {
+		if item.WorkItemID == "101" {
+			return "RESOLVED", "已解决", nil
+		}
+		return "OPEN", "", nil
+	}}
+	summary, err := engine.SyncMeegle(t.Context(), SyncRequest{ProjectID: project.ID}, source)
+	if err != nil || len(summary.Errors) != 0 || summary.Updated != 1 {
+		t.Fatalf("sync = %+v, %v", summary, err)
+	}
+	cleared, err := engine.db.GetBugCard(t.Context(), "resolved-upstream")
+	if err != nil || cleared.ColumnStatus != store.ColumnResolved || cleared.ExternalSyncStatus != store.SyncSynced ||
+		cleared.ExternalSyncError != "" || cleared.ResolutionReasonFinal != "Root cause fixed" {
+		t.Fatalf("cleared card = %+v, %v", cleared, err)
+	}
+	stillFailed, err := engine.db.GetBugCard(t.Context(), "still-open-upstream")
+	if err != nil || stillFailed.ColumnStatus != store.ColumnResolved || stillFailed.ExternalSyncStatus != store.SyncFailed ||
+		stillFailed.ExternalSyncError != "ErrFieldRequired" {
+		t.Fatalf("still-open card = %+v, %v", stillFailed, err)
+	}
+}

@@ -255,7 +255,8 @@ func (s *Store) MarkBugResolvedFromUpstream(ctx context.Context, id, note string
         SET column_status = ?, external_sync_status = ?, external_sync_error = '',
             resolution_reason_final = CASE WHEN resolution_reason_final = '' THEN ? ELSE resolution_reason_final END,
             updated_at = ?
-        WHERE id = ?`+mutableCardCondition, ColumnResolved, SyncSynced, note, time.Now().UTC(), id, ColumnResolved, SyncInProgress)
+        WHERE id = ? AND external_sync_status <> ? AND (column_status <> ? OR external_sync_status = ?)`,
+		ColumnResolved, SyncSynced, note, time.Now().UTC(), id, SyncInProgress, ColumnResolved, SyncFailed)
 	return count > 0, err
 }
 

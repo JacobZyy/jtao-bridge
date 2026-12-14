@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 )
 
 type UserInfo struct {
@@ -46,8 +45,8 @@ func (c *Client) CurrentUser(ctx context.Context) (UserInfo, error) {
 }
 
 func (c *Client) GetBugSnapshot(ctx context.Context, projectKey, workItemID string) (BugSnapshot, error) {
-	data, err := c.readIssue(ctx, "workitem", "get", projectKey, workItemID, "--fields", "current_status_operator,_field_linked_story")
-	if err != nil && strings.Contains(err.Error(), "_field_linked_story") && missingStoryField(err) {
+	data, err := c.readIssue(ctx, "workitem", "get", projectKey, workItemID, "--fields", "current_status_operator,"+defaultStoryFieldKey)
+	if err != nil && missingStoryField(err, defaultStoryFieldKey) {
 		// Spaces without the optional story relation still expose the status and assignees.
 		data, err = c.readIssue(ctx, "workitem", "get", projectKey, workItemID, "--fields", "current_status_operator")
 	}
@@ -221,6 +220,6 @@ func (item workItemData) snapshot() (BugSnapshot, error) {
 	if reporters := roleUsers(item.Roles, "reporter"); len(reporters) > 0 {
 		snapshot.Reporter = reporters[0]
 	}
-	snapshot.LinkedStoryID, snapshot.LinkedStoryName = linkedStory(item.value("_field_linked_story"))
+	snapshot.LinkedStoryID, snapshot.LinkedStoryName = linkedStory(item.value(defaultStoryFieldKey))
 	return snapshot, nil
 }

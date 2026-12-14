@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -56,7 +58,10 @@ func (c *Client) AuthStatus(ctx context.Context) (AuthStatus, error) {
 	return status, err
 }
 
-const mqlPageSize = 50
+const (
+	mqlPageSize          = 50
+	defaultStoryFieldKey = "_field_linked_story"
+)
 
 type ListBugsOptions struct {
 	ProjectKey         string
@@ -79,21 +84,22 @@ func (c *Client) ListBugsWithOptions(ctx context.Context, opts ListBugsOptions) 
 	if !validMQLIdentifier(opts.ProjectKey) || !validMQLIdentifier(opts.WorkItemType) {
 		return nil, errors.New("Meegle project key and bug type must be MQL identifiers")
 	}
+	storyField := opts.StoryFieldKey
+	if storyField == "" && opts.StoryName != "" {
+		detected, err := c.storyFieldKey(ctx, opts.ProjectKey, opts.WorkItemType)
+		if err != nil {
+			return nil, err
+		}
+		storyField = detected
+	}
+	storyField = cmp.Or(storyField, defaultStoryFieldKey)
+	if (opts.IncludeLinkedStory || opts.StoryName != "") && !validMQLIdentifier(storyField) {
+		return nil, errors.New("Meegle story field key must be an MQL identifier")
+	}
 	filter := "`archiving_date` IS NULL"
 	if opts.StoryName != "" {
-		field := opts.StoryFieldKey
-		if field == "" {
-			detected, err := c.storyFieldKey(ctx, opts.ProjectKey, opts.WorkItemType)
-			if err != nil {
-				return nil, err
-			}
-			field = detected
-		}
-		if !validMQLIdentifier(field) {
-			return nil, errors.New("Meegle story field key must be an MQL identifier")
-		}
 		// Meegle resolves related work items by exact name.
-		filter = fmt.Sprintf("`%s` = %s AND %s", field, mqlString(opts.StoryName), filter)
+		filter = fmt.Sprintf("`%s` = %s AND %s", storyField, mqlString(opts.StoryName), filter)
 	}
 	if opts.OnlyAssignedToMe {
 		filter += " AND array_contains(`current_status_operator`, current_login_user())"
@@ -101,13 +107,13 @@ func (c *Client) ListBugsWithOptions(ctx context.Context, opts ListBugsOptions) 
 	query := func(includeStory bool) (json.RawMessage, error) {
 		fields := "`work_item_id`, `name`, `description`, `owner`, `work_item_status`"
 		if includeStory {
-			fields += ", `_field_linked_story`"
+			fields += ", `" + storyField + "`"
 		}
 		mql := fmt.Sprintf("SELECT %s FROM `%s`.`%s` WHERE %s", fields, opts.ProjectKey, opts.WorkItemType, filter)
 		return c.Query(ctx, QueryRequest{ProjectKey: opts.ProjectKey, MQL: mql})
 	}
 	data, err := query(opts.IncludeLinkedStory)
-	if err != nil && opts.IncludeLinkedStory && missingStoryField(err) {
+	if err != nil && opts.IncludeLinkedStory && missingStoryField(err, storyField) {
 		// Only the projected column is optional. Never broaden a scoped WHERE.
 		data, err = query(false)
 	}
@@ -123,7 +129,7 @@ func (c *Client) ListBugsWithOptions(ctx context.Context, opts ListBugsOptions) 
 	if err := json.Unmarshal(data, &result); err != nil {
 		return nil, fmt.Errorf("decode Meegle query page metadata: %w", err)
 	}
-	bugs, err := decodeBugs(data)
+	bugs, err := decodeBugs(data, storyField)
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +148,7 @@ func (c *Client) ListBugsWithOptions(ctx context.Context, opts ListBugsOptions) 
 		if err != nil {
 			return nil, err
 		}
-		items, err := decodeBugs(data)
+		items, err := decodeBugs(data, storyField)
 		if err != nil {
 			return nil, err
 		}
@@ -159,13 +165,14 @@ func (c *Client) ListBugsWithOptions(ctx context.Context, opts ListBugsOptions) 
 	return bugs, nil
 }
 
-func missingStoryField(err error) bool {
+func missingStoryField(err error, storyField string) bool {
 	message := strings.ToLower(err.Error())
-	if strings.Contains(message, "metadata") || strings.Contains(message, "元数据") {
-		return true
-	}
-	return strings.Contains(message, "_field_linked_story") &&
-		(strings.Contains(message, "not found") || strings.Contains(message, "unknown") ||
+	// A short key like "story" may also occur inside another field key.
+	fieldPattern := `(^|\W)` + regexp.QuoteMeta(strings.ToLower(storyField)) + `(\W|$)`
+	matched, _ := regexp.MatchString(fieldPattern, message)
+	return matched &&
+		(strings.Contains(message, "metadata") || strings.Contains(message, "元数据") ||
+			strings.Contains(message, "not found") || strings.Contains(message, "unknown") ||
 			strings.Contains(message, "does not exist") || strings.Contains(message, "不存在"))
 }
 
@@ -201,7 +208,7 @@ func (c *Client) storyFieldKey(ctx context.Context, projectKey, workItemType str
 			}
 		}
 		if !result.Pagination.HasMore {
-			return "_field_linked_story", nil
+			return "", nil
 		}
 		req.PageNum++
 	}
@@ -224,15 +231,15 @@ func mqlString(value string) string {
 	return "'" + mqlStringEscapes.Replace(value) + "'"
 }
 
-func decodeBugs(data json.RawMessage) ([]Bug, error) {
-	rows, err := decodeQueryRows(data)
+func decodeBugs(data json.RawMessage, storyField string) ([]Bug, error) {
+	rows, err := decodeQueryRows(data, "work_item_status", storyField)
 	if err != nil {
 		return nil, err
 	}
 	var bugs []Bug
 	for _, row := range rows {
 		statusKey, statusName := bugStatus(row["work_item_status"])
-		storyID, storyName := linkedStory(row["_field_linked_story"])
+		storyID, storyName := linkedStory(row[storyField])
 		bugs = append(bugs, Bug{
 			ID: row.text("work_item_id"), Title: row.text("name"), Description: row.text("description"),
 			Reporter: row.text("owner"), URL: row.text("url"),
@@ -261,9 +268,19 @@ func linkedStory(value any) (string, string) {
 		if nested := field["struct_value"]; nested != nil {
 			return linkedStory(nested)
 		}
-		if field["id"] != nil || field["work_item_id"] != nil {
-			return cmp.Or(scalarText(field["id"]), scalarText(field["work_item_id"])),
-				cmp.Or(scalarText(field["name"]), scalarText(field["work_item_name"]))
+		if nested := field["key_label_value"]; nested != nil {
+			return linkedStory(nested)
+		}
+		// A bug stores one linked story. Keep the first relation with an ID.
+		if labels, ok := field["key_label_value_list"].([]any); ok {
+			for _, label := range labels {
+				if id, name := linkedStory(label); id != "" {
+					return id, name
+				}
+			}
+		}
+		if id := firstText(field, "id", "work_item_id", "key"); id != "" {
+			return id, firstText(field, "name", "work_item_name", "label")
 		}
 		if nested := field["string_value"]; nested != nil {
 			return linkedStory(nested)
@@ -304,7 +321,7 @@ func (row queryRow) text(key string) string {
 	return stringValue(row[key])
 }
 
-func decodeQueryRows(data json.RawMessage) ([]queryRow, error) {
+func decodeQueryRows(data json.RawMessage, rawFields ...string) ([]queryRow, error) {
 	// Rows can be nested beneath group data on the first page and beneath
 	// the paginated group on later pages. The SELECT controls the row fields.
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -314,13 +331,13 @@ func decodeQueryRows(data json.RawMessage) ([]queryRow, error) {
 		return nil, fmt.Errorf("decode Meegle query rows: %w", err)
 	}
 	var rows []queryRow
-	if err := collectQueryRows(page, &rows); err != nil {
+	if err := collectQueryRows(page, rawFields, &rows); err != nil {
 		return nil, err
 	}
 	return rows, nil
 }
 
-func collectQueryRows(value any, rows *[]queryRow) error {
+func collectQueryRows(value any, rawFields []string, rows *[]queryRow) error {
 	switch value := value.(type) {
 	case map[string]any:
 		if wrapped, ok := value["moql_field_list"]; ok {
@@ -328,10 +345,10 @@ func collectQueryRows(value any, rows *[]queryRow) error {
 			if !ok {
 				return errors.New("Meegle query row has an invalid moql_field_list")
 			}
-			value = unwrapMQLFields(fields)
+			value = unwrapMQLFields(fields, rawFields)
 		} else if _, flat := value["work_item_id"]; !flat {
 			for _, child := range value {
-				if err := collectQueryRows(child, rows); err != nil {
+				if err := collectQueryRows(child, rawFields, rows); err != nil {
 					return err
 				}
 			}
@@ -344,7 +361,7 @@ func collectQueryRows(value any, rows *[]queryRow) error {
 		*rows = append(*rows, row)
 	case []any:
 		for _, child := range value {
-			if err := collectQueryRows(child, rows); err != nil {
+			if err := collectQueryRows(child, rawFields, rows); err != nil {
 				return err
 			}
 		}
@@ -352,12 +369,12 @@ func collectQueryRows(value any, rows *[]queryRow) error {
 	return nil
 }
 
-func unwrapMQLFields(fields []any) queryRow {
+func unwrapMQLFields(fields []any, rawFields []string) queryRow {
 	row := make(queryRow, len(fields))
 	for _, raw := range fields {
 		field, _ := raw.(map[string]any)
 		key, _ := field["key"].(string)
-		if key == "work_item_status" || key == "_field_linked_story" {
+		if slices.Contains(rawFields, key) {
 			row[key] = field["value"]
 			continue
 		}

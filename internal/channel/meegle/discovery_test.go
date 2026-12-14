@@ -3,6 +3,7 @@ package meegle
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -14,7 +15,7 @@ const bugSelect = "SELECT `work_item_id`, `name`, `description`, `owner`, `work_
 func TestListBugsDecodesRealAndFlatRows(t *testing.T) {
 	const query = bugSelect + ", `_field_linked_story` FROM `project`.`issue` WHERE `archiving_date` IS NULL AND array_contains(`current_status_operator`, current_login_user())"
 	client := readFixtureClient(t, queryFixture("project", query, `{
-		"session_id":"session","list":[{"count":2,"group_infos":[{"group_id":"1"}]}],
+		"session_id":"session","list":[{"count":3,"group_infos":[{"group_id":"1"}]}],
 		"data":{"1":[
 			{"moql_field_list":[
 				{"key":"work_item_id","value":{"long_value":9007199254740993}},
@@ -26,7 +27,13 @@ func TestListBugsDecodesRealAndFlatRows(t *testing.T) {
 			]},
 			{"work_item_id":7207188230,"name":"Broken labels","description":"Labels overlap",
 				"owner":"Legacy owner","url":"https://example.invalid/legacy",
-				"work_item_status":"CLOSED","_field_linked_story":{"id":"42","name":"Labels"}}
+				"work_item_status":"CLOSED","_field_linked_story":{"id":"42","name":"Labels"}},
+			{"moql_field_list":[
+				{"key":"work_item_id","value":{"long_value":123}},
+				{"key":"name","value":{"string_value":"Missing price"}},
+				{"key":"_field_linked_story","value_type":"key_label_value",
+					"value":{"key_label_value":{"key":"7164818013","label":"兴趣寄卖迁移"}}}
+			]}
 		]}
 	}`))
 	want := []Bug{
@@ -40,6 +47,10 @@ func TestListBugsDecodesRealAndFlatRows(t *testing.T) {
 			URL:       "https://example.invalid/legacy",
 			StatusKey: "CLOSED", StatusName: "CLOSED", LinkedStoryID: "42", LinkedStoryName: "Labels",
 		},
+		{
+			ID: "123", Title: "Missing price", URL: "https://project.feishu.cn/product/issue/detail/123",
+			LinkedStoryID: "7164818013", LinkedStoryName: "兴趣寄卖迁移",
+		},
 	}
 	got, err := client.ListBugsWithOptions(t.Context(), ListBugsOptions{ProjectKey: "project", SimpleName: "product", OnlyAssignedToMe: true, IncludeLinkedStory: true})
 	if err != nil || !reflect.DeepEqual(got, want) {
@@ -47,9 +58,87 @@ func TestListBugsDecodesRealAndFlatRows(t *testing.T) {
 	}
 }
 
+func TestLinkedStoryValues(t *testing.T) {
+	for _, tc := range []struct {
+		value, id, name string
+	}{
+		{`{"key":"42","label":"Checkout"}`, "42", "Checkout"},
+		{`{"key_label_value_list":[{"key":9007199254740993,"label":"First"},{"key":"2","label":"Second"}]}`, "9007199254740993", "First"},
+		{`{"key_label_value_list":[{"label":"Missing ID"},{"key":"2","label":"Second"}]}`, "2", "Second"},
+		{`{"key_label_value_list":[]}`, "", ""},
+		{`{"struct_value":{"work_item_id":123,"work_item_name":"Cart"}}`, "123", "Cart"},
+		{`{"string_value":"456"}`, "456", ""},
+		{`{"string_value":"{\"id\":9007199254740995,\"name\":\"Legacy\"}"}`, "9007199254740995", "Legacy"},
+		{`"{\"key_label_value\":{\"key\":\"789\",\"label\":\"Shipping\"}}"`, "789", "Shipping"},
+	} {
+		var value any
+		if err := decodeData(json.RawMessage(tc.value), &value); err != nil {
+			t.Fatal(err)
+		}
+		if id, name := linkedStory(value); id != tc.id || name != tc.name {
+			t.Errorf("linkedStory(%s) = %q, %q, want %q, %q", tc.value, id, name, tc.id, tc.name)
+		}
+	}
+}
+
+func TestListBugsConfiguredStoryFieldAcrossPages(t *testing.T) {
+	const query = bugSelect + ", `custom_story` FROM `project`.`issue` WHERE `archiving_date` IS NULL"
+	var rows []string
+	for i := 1; i <= mqlPageSize; i++ {
+		rows = append(rows, fmt.Sprintf(`{"work_item_id":%d,"name":"Bug","custom_story":{"key":"42","label":"Cart"},"_field_linked_story":"other"}`, i))
+	}
+	firstPage := fmt.Sprintf(`{"session_id":"session","list":[{"count":%d}],"data":{"1":[%s]}}`, mqlPageSize+1, strings.Join(rows, ","))
+	client := readFixtureClient(t,
+		queryFixture("project", query, firstPage),
+		readFixture{"workitem", "query", `{"project_key":"project","session_id":"session","group_pagination_list":[{"group_id":"1","page_num":2}]}`,
+			`{"data":{"1":[{"moql_field_list":[
+				{"key":"work_item_id","value":{"long_value":101}},{"key":"name","value":{"string_value":"Bug"}},
+				{"key":"custom_story","value":{"key_label_value":{"key":"43","label":"Checkout"}}}
+			]}]}}`},
+	)
+	bugs, err := client.ListBugsWithOptions(t.Context(), ListBugsOptions{
+		ProjectKey: "project", StoryFieldKey: "custom_story", IncludeLinkedStory: true,
+	})
+	if err != nil || len(bugs) != mqlPageSize+1 {
+		t.Fatalf("ListBugsWithOptions returned %d bugs, %v", len(bugs), err)
+	}
+	if first, last := bugs[0], bugs[mqlPageSize]; first.LinkedStoryID != "42" || first.LinkedStoryName != "Cart" ||
+		last.LinkedStoryID != "43" || last.LinkedStoryName != "Checkout" {
+		t.Fatalf("unexpected linked stories on first and second pages: %+v, %+v", first, last)
+	}
+}
+
+func TestListBugsRejectsInvalidStoryProjection(t *testing.T) {
+	client := readFixtureClient(t)
+	_, err := client.ListBugsWithOptions(t.Context(), ListBugsOptions{
+		ProjectKey: "project", StoryFieldKey: "bad`key", IncludeLinkedStory: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "story field key") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+const storyFieldsParams = `{"project_key":"project","work_item_type":"issue",
+	"field_types":["workitem_related_select","workitem_related_multi_select"],"page_num":1}`
+
+func TestListBugsProjectsDetectedStoryField(t *testing.T) {
+	const query = bugSelect + ", `field_story` FROM `project`.`issue` WHERE `field_story` = 'Checkout' AND `archiving_date` IS NULL"
+	client := readFixtureClient(t,
+		readFixture{"workitem", "meta-fields", storyFieldsParams, `{"list":[{"field_key":"field_story","related_work_item_info":[{"work_item_type":"story"}]}]}`},
+		queryFixture("project", query, `{"data":{"1":[{"moql_field_list":[
+			{"key":"work_item_id","value":{"long_value":1}},{"key":"name","value":{"string_value":"Bug"}},
+			{"key":"field_story","value_type":"key_label_value_list","value":{"key_label_value_list":[{"key":"42","label":"Checkout"}]}}
+		]}]}}`),
+	)
+	bugs, err := client.ListBugsWithOptions(t.Context(), ListBugsOptions{
+		ProjectKey: "project", StoryName: "Checkout", IncludeLinkedStory: true,
+	})
+	if err != nil || len(bugs) != 1 || bugs[0].LinkedStoryID != "42" || bugs[0].LinkedStoryName != "Checkout" {
+		t.Fatalf("ListBugsWithOptions = %+v, %v", bugs, err)
+	}
+}
+
 func TestListBugsFiltersByExactStoryName(t *testing.T) {
-	const fieldsParams = `{"project_key":"project","work_item_type":"issue",
-		"field_types":["workitem_related_select","workitem_related_multi_select"],"page_num":1}`
 	for _, tc := range []struct {
 		name, configuredField, metadata, wantField string
 	}{
@@ -67,7 +156,7 @@ func TestListBugsFiltersByExactStoryName(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var fixtures []readFixture
 			if tc.metadata != "" {
-				fixtures = append(fixtures, readFixture{"workitem", "meta-fields", fieldsParams, tc.metadata})
+				fixtures = append(fixtures, readFixture{"workitem", "meta-fields", storyFieldsParams, tc.metadata})
 			}
 			query := bugSelect + " FROM `project`.`issue` WHERE `" +
 				tc.wantField + "` = 'Owner''s checkout \\\\ refresh' AND `archiving_date` IS NULL"
@@ -89,7 +178,11 @@ func TestListBugsOptionalStoryFallbackKeepsFilters(t *testing.T) {
 		message string
 		retry   bool
 	}{
-		{"metadata error: _field_linked_story not found", true},
+		{"custom_story not found", true},
+		{"字段 CUSTOM_STORY 不存在", true},
+		{"metadata error: custom_story not found", true},
+		{"metadata error: _field_linked_story not found", false},
+		{"custom_story_extra not found", false},
 		{"Permission denied", false},
 	} {
 		t.Run(tc.message, func(t *testing.T) {
@@ -97,7 +190,7 @@ func TestListBugsOptionalStoryFallbackKeepsFilters(t *testing.T) {
 			client := New("", runnerFunc(func(_ context.Context, binary string, args ...string) ([]byte, []byte, error) {
 				calls++
 				if calls == 1 {
-					want := queryFixture("project", bugSelect+", `_field_linked_story`"+scope, "")
+					want := queryFixture("project", bugSelect+", `custom_story`"+scope, "")
 					assertCommand(t, binary, args, "workitem", "query", want.params)
 					return []byte(`{"error":{"message":"` + tc.message + `"}}`), nil, nil
 				}
@@ -127,7 +220,7 @@ func TestBugStatusAndRelationValues(t *testing.T) {
 		{"moql_field_list":[{"key":"work_item_id","value":{"long_value":3}},{"key":"name","value":{"string_value":"C"}},
 			{"key":"work_item_status","value":{"string_value":"resolved"}},
 			{"key":"_field_linked_story","value":{"struct_value":"{\"id\":43,\"name\":\"Story\"}"}}]}
-	]`))
+	]`), defaultStoryFieldKey)
 	if err != nil || len(bugs) != 3 || bugs[0].StatusName != "已终止" || bugs[2].LinkedStoryName != "Story" {
 		t.Fatalf("decode = %+v, %v", bugs, err)
 	}

@@ -182,6 +182,105 @@ func TestSyncPrefersLinkedRowOverIncompleteDuplicate(t *testing.T) {
 	}
 }
 
+func TestSyncRetriagesUnmappedCardsAfterStoryAttribution(t *testing.T) {
+	ctx := t.Context()
+	var branches []string
+	engine, cfg := storyEngine(t, classifyFunc(func(_ context.Context, p config.BugProjectConfig, _ boundary.Report) boundary.Result {
+		branches = append(branches, p.TargetBranch)
+		if p.WorkspaceRoot == "" {
+			return boundary.Result{Verdict: store.BoundaryNeedsHuman, Reason: "No frontend workspace is mapped to this report."}
+		}
+		return frontendFinding()
+	}))
+	cfg.AutoDispatchFix = true // The fixture rejects any attempt to create a fix.
+	cart, checkout := cfg.Projects[0], cfg.Projects[1]
+	cfg.Projects = cfg.Projects[:1]
+	key := cart.MeegleProjectKey
+	source := &syncSource{items: map[string][]meegle.Bug{key: {
+		{ID: "1", Title: "Cart"},
+		{ID: "2", Title: "Checkout", LinkedStoryID: checkout.MeegleStoryID},
+	}}}
+	checkSync := func(created, updated, unchanged int) {
+		t.Helper()
+		summary, err := engine.SyncMeegle(ctx, SyncRequest{}, source)
+		if err != nil || len(summary.Errors) != 0 || summary.Created != created || summary.Updated != updated || summary.Unchanged != unchanged {
+			t.Fatalf("sync = %+v, %v", summary, err)
+		}
+	}
+	checkSync(2, 0, 0)
+	checkSync(0, 0, 2) // Neither report has a mapped story yet.
+
+	// A resolver can identify the story before it finds a local checkout.
+	bound := checkout
+	bound.WorkspaceRoot = ""
+	engine.BindStory = func(_ context.Context, _ config.BugProjectConfig, item meegle.Bug) (config.BugProjectConfig, error) {
+		if item.LinkedStoryID != checkout.MeegleStoryID {
+			t.Fatalf("unexpected auto-bind for %+v", item)
+		}
+		cfg.Projects = []config.BugProjectConfig{cart, bound}
+		return bound, nil
+	}
+	checkSync(0, 1, 1)
+	if card, err := engine.db.GetBugCardByMeegleWorkItem(ctx, key, "2"); err != nil || card.ProjectID != checkout.ID ||
+		card.WorkspaceRoot != "" || card.ColumnStatus != store.ColumnNeedsHuman {
+		t.Fatalf("story without a workspace = %+v, %v", card, err)
+	}
+
+	source.items[key][0].LinkedStoryID = cart.MeegleStoryID
+	bound = checkout
+	checkSync(0, 2, 0)
+	checkSync(0, 0, 2)
+	if !slices.Equal(branches, []string{"", "", cart.TargetBranch, checkout.TargetBranch}) {
+		t.Fatalf("triage branches = %q", branches)
+	}
+	for id, project := range map[string]config.BugProjectConfig{"1": cart, "2": checkout} {
+		card, err := engine.db.GetBugCardByMeegleWorkItem(ctx, key, id)
+		if err != nil || card.ProjectID != project.ID || card.MeegleStoryID != project.MeegleStoryID ||
+			card.WorkspaceRoot != project.WorkspaceRoot || card.ColumnStatus != store.ColumnTriaging ||
+			card.BoundaryVerdict != store.BoundaryFrontendLocal {
+			t.Fatalf("re-triaged card %s = %+v, %v", id, card, err)
+		}
+	}
+}
+
+func TestSyncSkipsIneligibleStoryRetriage(t *testing.T) {
+	ctx := t.Context()
+	engine, cfg := storyEngine(t, classifyFunc(func(_ context.Context, _ config.BugProjectConfig, report boundary.Report) boundary.Result {
+		t.Fatalf("unexpected triage of %q", report.Title)
+		return boundary.Result{}
+	}))
+	cfg.Projects[1].RepoRole = config.RepoRoleBackend
+	cart, backend := cfg.Projects[0], cfg.Projects[1]
+	key := cart.MeegleProjectKey
+	source := &syncSource{items: make(map[string][]meegle.Bug)}
+	for _, card := range []store.BugCard{
+		{ID: "mapped", ColumnStatus: store.ColumnNeedsHuman, WorkspaceRoot: cart.WorkspaceRoot},
+		{ID: "moved", ColumnStatus: store.ColumnTriaging},
+		{ID: "fixing", ColumnStatus: store.ColumnFixing},
+		{ID: "syncing", ColumnStatus: store.ColumnNeedsHuman, ExternalSyncStatus: store.SyncInProgress},
+		{ID: "resolved", ColumnStatus: store.ColumnResolved},
+		{ID: "backend", ColumnStatus: store.ColumnNeedsHuman},
+	} {
+		card.SourceType, card.Title, card.BoundaryVerdict = store.SourceMeegle, card.ID, store.BoundaryNeedsHuman
+		card.MeegleProjectKey, card.MeegleWorkItemID = key, card.ID
+		if err := engine.db.CreateBugCard(ctx, card); err != nil {
+			t.Fatal(err)
+		}
+		item := meegle.Bug{ID: card.ID, Title: card.ID, LinkedStoryID: cart.MeegleStoryID}
+		switch card.ID {
+		case "resolved":
+			item.StatusKey = "CLOSED"
+		case "backend":
+			item.LinkedStoryID = backend.MeegleStoryID
+		}
+		source.items[key] = append(source.items[key], item)
+	}
+	summary, err := engine.SyncMeegle(ctx, SyncRequest{}, source)
+	if err != nil || len(summary.Errors) != 0 || summary.Updated != len(source.items[key]) {
+		t.Fatalf("story updates = %+v, %v", summary, err)
+	}
+}
+
 func TestSyncArchiveScopeAndSnapshotAttribution(t *testing.T) {
 	ctx := t.Context()
 	engine, cfg := storyEngine(t, nil)

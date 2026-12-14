@@ -399,12 +399,17 @@ func (e *Engine) importMeegleBug(ctx context.Context, project config.BugProjectC
 	if err != nil {
 		return false, false, err
 	}
+	var retryUnmapped bool
 	if !created {
 		// Another sync may have already triaged this card while we waited for the lock.
 		card, err = e.db.GetBugCardByMeegleWorkItem(ctx, project.MeegleProjectKey, item.ID)
-		if err != nil || card.SourceType != store.SourceMeegle || card.ColumnStatus != store.ColumnTriaging ||
-			(card.BoundaryVerdict != store.BoundaryUnknown && card.BoundaryVerdict != "") || mutableCard(card) != nil {
+		if err != nil || card.SourceType != store.SourceMeegle || mutableCard(card) != nil {
 			return false, updated, err
+		}
+		unclassified := card.ColumnStatus == store.ColumnTriaging && (card.BoundaryVerdict == store.BoundaryUnknown || card.BoundaryVerdict == "")
+		retryUnmapped = card.ColumnStatus == store.ColumnNeedsHuman && card.WorkspaceRoot == ""
+		if !unclassified && !retryUnmapped {
+			return false, updated, nil
 		}
 		if card.WorkspaceRoot != "" && card.WorkspaceRoot != project.WorkspaceRoot {
 			project, _ = mappedProject(e.currentConfig().Projects, card, card.WorkspaceRoot)
@@ -419,6 +424,17 @@ func (e *Engine) importMeegleBug(ctx context.Context, project config.BugProjectC
 		} else if bound.MeegleProjectKey == card.MeegleProjectKey && bound.MeegleStoryID == item.LinkedStoryID {
 			project = bound
 			setCardStory(&card, bound)
+		}
+	}
+	if retryUnmapped {
+		// A space-wide query alone cannot assign a story's workspace.
+		if project.MeegleStoryID == "" {
+			return false, updated, bindErr
+		}
+		if _, ok := boundary.MappedRepo(project, project.WorkspaceRoot); !ok {
+			// Auto-binding can supply story metadata without a local frontend checkout.
+			changed, err := e.db.UpdateBugStory(ctx, card)
+			return false, updated || changed, errors.Join(bindErr, err)
 		}
 	}
 	report := boundary.Report{Title: card.Title, Description: card.Description}

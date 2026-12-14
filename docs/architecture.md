@@ -74,6 +74,8 @@ The `BugOverviewSnapshot` includes an optional `resolveFieldsByProject` map. Eac
 
 Overview and SSE snapshots read SQLite without running Meegle. They reuse the last authentication result from `GET /api/health`. Before the first health check, `health.meegle.authenticated` defaults to `false`.
 
+Each card exposes `meegleStoryId`, `meegleStoryName` and the local mapping's `projectId`. Meegle's linked story takes precedence. The bridge matches its ID and space key together and keeps the story details even if no local mapping exists. Without a link, a unique active story bound to the source chat supplies the mapping. Ambiguous and unbound reports keep empty attribution fields. A later sync can fill them in once the report has a Meegle work item and linked story.
+
 ```json
 {
   "generatedAt": "2026-12-10T14:00:00Z",
@@ -92,6 +94,8 @@ Overview and SSE snapshots read SQLite without running Meegle. They reuse the la
       "id": "proj-1",
       "name": "Example Frontend",
       "meegleProjectKey": "example_key",
+      "meegleStoryId": "42",
+      "meegleStoryName": "Checkout",
       "feishuChatIds": ["oc_xxx"],
       "workspaceRoot": "/abs/path/to/repo",
       "repoRole": "frontend",
@@ -110,6 +114,9 @@ Overview and SSE snapshots read SQLite without running Meegle. They reuse the la
       "sourceChatId": "oc_xxx",
       "sourceMessageId": "om_xxx",
       "meegleProjectKey": "example_key",
+      "meegleStoryId": "42",
+      "meegleStoryName": "Checkout",
+      "projectId": "proj-1",
       "meegleWorkItemId": "123456",
       "meegleUrl": "https://project.feishu.cn/...",
       "title": "Button alignment broken",
@@ -172,7 +179,7 @@ Server-Sent Events (`text/event-stream`) emitting:
 
 ### `POST /api/bugs/sync`
 Request: `{ "projectId"?: string }`
-Syncs one specified enabled project or all enabled projects and returns the summary and snapshot. With no project ID and no enabled mappings, the bridge discovers accessible Meegle spaces and queries each one.
+Syncs one specified enabled project or all active projects and returns the summary and snapshot. Polling and full sync skip archived mappings, including follow-up status checks. An explicit `projectId` can sync an enabled archived mapping without restoring it. With no project ID and no enabled or archived mappings, the bridge discovers accessible Meegle spaces and queries each one.
 
 Only `serve` starts a poller. The HTTP bridge, CLI, MCP and owner commands serialize imports for the same board using an empty SQLite lock file adjacent to the database (`<database>.sync.lock`). While polling is enabled, the service checks the lock file's modification time every 100 ms for resets from other processes. It also checks the shared sync audit when refreshing snapshots and before running a scheduled import.
 
@@ -249,6 +256,12 @@ Reads or updates `~/.jtao-bridge/config.json`, including `ownerOpenId`, `allowed
 | `meeglePollIntervalMinutes` | `20` | `serve` waits this many minutes before the first sync and after each manual or scheduled sync. Accepts 0–1440. Set to 0 to disable automatic polling while keeping manual sync available. |
 | `onlyAssignedToMe` | `true` | Includes issues where the current Meegle user is one of the current assignees. |
 | `groupChatMuted` | `true` | Ignores group reports and records the results of owner commands locally without replying in the group. |
+
+### `POST /api/bugs/projects/archive`
+
+Send `{"projectId":"proj-1","archived":true}` to archive a mapping or use `false` to restore it. The response is the updated project config. The same optional `archived` flag is accepted on each project in `POST /api/bugs/config`. It defaults to false and is omitted when false.
+
+Changes refresh the overview stream. The mapping, chat bindings and historical cards remain available. Missing or invalid fields return HTTP 400 and an unknown project ID returns HTTP 404.
 
 ### `POST /api/bot/toggle`
 Request: `{ "enabled": boolean }`

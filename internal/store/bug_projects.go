@@ -8,8 +8,8 @@ import (
 
 const projectFields = `name, meegle_project_key, feishu_chat_ids, workspace_root,
     repo_role, owned_paths, api_client_paths, delivery_mode,
-    meegle_bug_type, meegle_resolve_field_key, meegle_role_hints, enabled`
-const projectPlaceholders = `?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?`
+    meegle_bug_type, meegle_resolve_field_key, meegle_role_hints, enabled, archived`
+const projectPlaceholders = `?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?`
 
 func (s *Store) CreateBugProject(ctx context.Context, project config.BugProjectConfig) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO bug_projects (`+projectFields+`, id)
@@ -39,7 +39,7 @@ func projectArgs(project config.BugProjectConfig) []any {
 		project.Name, project.MeegleProjectKey, jsonStrings(project.FeishuChatIDs), project.WorkspaceRoot,
 		project.RepoRole, jsonStrings(project.OwnedPaths), jsonStrings(project.APIClientPaths), project.DeliveryMode,
 		project.MeegleBugType, project.MeegleResolveFieldKey, jsonStrings(project.MeegleRoleHints), project.Enabled,
-		project.ID,
+		project.Archived, project.ID,
 	}
 }
 
@@ -47,6 +47,6 @@ func scanBugProject(row scanner) (config.BugProjectConfig, error) {
 	var project config.BugProjectConfig
 	err := row.Scan(&project.ID, &project.Name, &project.MeegleProjectKey, (*jsonStrings)(&project.FeishuChatIDs), &project.WorkspaceRoot,
 		&project.RepoRole, (*jsonStrings)(&project.OwnedPaths), (*jsonStrings)(&project.APIClientPaths), &project.DeliveryMode,
-		&project.MeegleBugType, &project.MeegleResolveFieldKey, (*jsonStrings)(&project.MeegleRoleHints), &project.Enabled)
+		&project.MeegleBugType, &project.MeegleResolveFieldKey, (*jsonStrings)(&project.MeegleRoleHints), &project.Enabled, &project.Archived)
 	return project, err
 }

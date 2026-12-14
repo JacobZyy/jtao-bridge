@@ -7,8 +7,37 @@ import (
 	"strings"
 
 	"github.com/JacobZyy/jtao-bridge/internal/boundary"
+	"github.com/JacobZyy/jtao-bridge/internal/config"
 	"github.com/JacobZyy/jtao-bridge/internal/gateway"
 )
+
+// A direct message is no more evidence of a story than an unbound group.
+// Legacy space-only bindings still provide triage context when no story is bound.
+func inboundProject(projects []config.BugProjectConfig, chatID string) config.BugProjectConfig {
+	if chatID == "" {
+		return config.BugProjectConfig{}
+	}
+	var story, legacy config.BugProjectConfig
+	var legacyCount int
+	for _, project := range projects {
+		if !project.Enabled || project.Archived || !slices.Contains(project.FeishuChatIDs, chatID) {
+			continue
+		}
+		if project.MeegleStoryID == "" {
+			legacy = project
+			legacyCount++
+			continue
+		}
+		if story.ID != "" {
+			return config.BugProjectConfig{}
+		}
+		story = project
+	}
+	if story.ID == "" && legacyCount == 1 {
+		return legacy
+	}
+	return story
+}
 
 var (
 	leadingMention  = regexp.MustCompile(`^@[^\s:：]+[\s:：]+`)

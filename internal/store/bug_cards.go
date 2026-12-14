@@ -52,6 +52,9 @@ type BugCard struct {
 	SourceChatID          string             `json:"sourceChatId"`
 	SourceMessageID       string             `json:"sourceMessageId"`
 	MeegleProjectKey      string             `json:"meegleProjectKey"`
+	MeegleStoryID         string             `json:"meegleStoryId"`
+	MeegleStoryName       string             `json:"meegleStoryName"`
+	ProjectID             string             `json:"projectId"`
 	MeegleWorkItemID      string             `json:"meegleWorkItemId"`
 	MeegleURL             string             `json:"meegleUrl"`
 	Title                 string             `json:"title"`
@@ -75,11 +78,12 @@ type BugCard struct {
 }
 
 const cardFields = `source_type, source_chat_id, source_message_id,
-    meegle_project_key, meegle_work_item_id, meegle_url, title, description, reporter,
+    meegle_project_key, meegle_story_id, meegle_story_name, project_id,
+    meegle_work_item_id, meegle_url, title, description, reporter,
     column_status, boundary_verdict, boundary_reason, triage_summary,
     evidence_refs, handoff_draft, decision_questions, verify_guide,
     resolution_reason_draft, resolution_reason_final, external_sync_status, external_sync_error, workspace_root`
-const cardPlaceholders = `?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?`
+const cardPlaceholders = `?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?`
 const cardColumns = `id, ` + cardFields + `, created_at, updated_at`
 const insertCard = `INSERT INTO bug_cards (` + cardFields + `, created_at, updated_at, id)
         VALUES (` + cardPlaceholders + `, ?, ?, ?)`
@@ -231,7 +235,38 @@ func (s *Store) UpsertMeegleBugCard(ctx context.Context, card BugCard) (created,
 	if err != nil {
 		return false, false, err
 	}
-	return false, count != 0, tx.Commit()
+	storyChanged, err := refreshBugStory(ctx, tx, card, updatedAt)
+	if err != nil {
+		return false, false, err
+	}
+	return false, count != 0 || storyChanged, tx.Commit()
+}
+
+// UpdateBugStory also applies to linked IM reports and status-only snapshots.
+// Never replace the local report or workflow when refreshing its attribution.
+func (s *Store) UpdateBugStory(ctx context.Context, card BugCard) (bool, error) {
+	return refreshBugStory(ctx, s.db, card, time.Now().UTC())
+}
+
+func refreshBugStory(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, card BugCard, updatedAt time.Time) (bool, error) {
+	// Some spaces cannot project the linked story. Missing data must not
+	// erase a known link or match other cards without a work item.
+	if card.MeegleStoryID == "" || card.MeegleProjectKey == "" || card.MeegleWorkItemID == "" {
+		return false, nil
+	}
+	result, err := db.ExecContext(ctx, `UPDATE bug_cards
+        SET meegle_story_id = ?, meegle_story_name = ?, project_id = ?, updated_at = ?
+        WHERE meegle_project_key = ? AND meegle_work_item_id = ?
+          AND (meegle_story_id <> ? OR meegle_story_name <> ? OR project_id <> ?)`,
+		card.MeegleStoryID, card.MeegleStoryName, card.ProjectID, updatedAt, card.MeegleProjectKey, card.MeegleWorkItemID,
+		card.MeegleStoryID, card.MeegleStoryName, card.ProjectID)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count != 0, err
 }
 
 func (s *Store) UpdateBugCard(ctx context.Context, card BugCard) error {
@@ -314,7 +349,8 @@ func (s *Store) DeleteBugCard(ctx context.Context, id string) error {
 func cardArgs(card BugCard) []any {
 	return []any{
 		card.SourceType, card.SourceChatID, card.SourceMessageID,
-		card.MeegleProjectKey, card.MeegleWorkItemID, card.MeegleURL, card.Title, card.Description, card.Reporter,
+		card.MeegleProjectKey, card.MeegleStoryID, card.MeegleStoryName, card.ProjectID,
+		card.MeegleWorkItemID, card.MeegleURL, card.Title, card.Description, card.Reporter,
 		card.ColumnStatus, card.BoundaryVerdict, card.BoundaryReason, card.TriageSummary,
 		jsonStrings(card.EvidenceRefs), card.HandoffDraft, jsonStrings(card.DecisionQuestions), card.VerifyGuide,
 		card.ResolutionReasonDraft, card.ResolutionReasonFinal, card.ExternalSyncStatus, card.ExternalSyncError, card.WorkspaceRoot,
@@ -324,7 +360,8 @@ func cardArgs(card BugCard) []any {
 func scanBugCard(row scanner) (BugCard, error) {
 	var card BugCard
 	err := row.Scan(&card.ID, &card.SourceType, &card.SourceChatID, &card.SourceMessageID,
-		&card.MeegleProjectKey, &card.MeegleWorkItemID, &card.MeegleURL, &card.Title, &card.Description, &card.Reporter,
+		&card.MeegleProjectKey, &card.MeegleStoryID, &card.MeegleStoryName, &card.ProjectID,
+		&card.MeegleWorkItemID, &card.MeegleURL, &card.Title, &card.Description, &card.Reporter,
 		&card.ColumnStatus, &card.BoundaryVerdict, &card.BoundaryReason, &card.TriageSummary,
 		(*jsonStrings)(&card.EvidenceRefs), &card.HandoffDraft, (*jsonStrings)(&card.DecisionQuestions), &card.VerifyGuide,
 		&card.ResolutionReasonDraft, &card.ResolutionReasonFinal, &card.ExternalSyncStatus, &card.ExternalSyncError, &card.WorkspaceRoot,

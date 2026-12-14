@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS bug_projects (
     meegle_bug_type TEXT NOT NULL,
     meegle_resolve_field_key TEXT NOT NULL,
     meegle_role_hints TEXT NOT NULL,
-    enabled INTEGER NOT NULL
+    enabled INTEGER NOT NULL,
+    archived INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS bug_cards (
@@ -33,6 +34,9 @@ CREATE TABLE IF NOT EXISTS bug_cards (
     source_chat_id TEXT NOT NULL,
     source_message_id TEXT NOT NULL,
     meegle_project_key TEXT NOT NULL,
+    meegle_story_id TEXT NOT NULL DEFAULT '',
+    meegle_story_name TEXT NOT NULL DEFAULT '',
+    project_id TEXT NOT NULL DEFAULT '',
     meegle_work_item_id TEXT NOT NULL,
     meegle_url TEXT NOT NULL,
     title TEXT NOT NULL,

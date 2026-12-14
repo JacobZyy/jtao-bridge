@@ -1,16 +1,15 @@
 package server
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
-	"slices"
 	"strings"
 
+	"github.com/JacobZyy/jtao-bridge/internal/bug"
 	"github.com/JacobZyy/jtao-bridge/internal/channel/meegle"
 	"github.com/JacobZyy/jtao-bridge/internal/config"
 	"github.com/JacobZyy/jtao-bridge/internal/store"
@@ -72,25 +71,28 @@ func (b *Bridge) ShowBug(ctx context.Context, req ShowBugRequest) (BugContext, e
 }
 
 func (b *Bridge) projectForBug(card store.BugCard) *config.BugProjectConfig {
-	var byKey, byChat *config.BugProjectConfig
-	for _, project := range b.currentConfig().Projects {
-		if !project.Enabled {
+	projects := b.currentConfig().Projects
+	if project, ok := bug.ProjectForCard(projects, card); ok {
+		result := snapshotProject(project)
+		return &result
+	}
+	if card.MeegleStoryID != "" || card.ProjectID != "" || card.MeegleProjectKey == "" {
+		return nil
+	}
+	// Legacy cards can still display a unique workspace context. Never use
+	// this to assign a story to a chat report or pick between shared repos.
+	var selected *config.BugProjectConfig
+	for _, project := range projects {
+		if !project.Enabled || project.MeegleProjectKey != card.MeegleProjectKey ||
+			(card.SourceChatID != "" && project.MeegleStoryID != "") ||
+			(card.WorkspaceRoot != "" && filepath.Clean(card.WorkspaceRoot) != filepath.Clean(project.WorkspaceRoot)) {
 			continue
 		}
-		if card.MeegleProjectKey != "" && card.MeegleProjectKey == project.MeegleProjectKey {
-			if card.WorkspaceRoot != "" && filepath.Clean(card.WorkspaceRoot) == filepath.Clean(project.WorkspaceRoot) {
-				byKey = &project
-				break
-			}
-			if byKey == nil {
-				byKey = &project
-			}
+		if selected != nil {
+			return nil
 		}
-		if byChat == nil && card.SourceChatID != "" && slices.Contains(project.FeishuChatIDs, card.SourceChatID) {
-			byChat = &project
-		}
+		selected = &project
 	}
-	selected := cmp.Or(byKey, byChat)
 	if selected == nil {
 		return nil
 	}

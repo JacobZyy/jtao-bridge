@@ -97,7 +97,7 @@ func (e *Engine) HandleInbound(ctx context.Context, event gateway.InboundEvent) 
 		return false, nil
 	}
 
-	project := inboundProject(cfg.Projects, event)
+	project := inboundProject(cfg.Projects, event.ChatID)
 	id := sha256.Sum256([]byte(event.Channel + ":" + event.MessageID))
 	card := store.BugCard{
 		ID: fmt.Sprintf("bug_%x", id[:12]), SourceType: store.SourceLarkIM, SourceChatID: event.ChatID,
@@ -106,6 +106,7 @@ func (e *Engine) HandleInbound(ctx context.Context, event gateway.InboundEvent) 
 		ColumnStatus: store.ColumnTriaging, BoundaryVerdict: store.BoundaryUnknown, ExternalSyncStatus: store.SyncNotSynced,
 		EvidenceRefs: []string{}, DecisionQuestions: []string{},
 	}
+	setCardStory(&card, project)
 	unlock := e.lockCard(card.ID)
 	defer unlock()
 	if err := e.db.CreateBugCard(ctx, card); err != nil {
@@ -316,26 +317,6 @@ func mutableCard(card store.BugCard) error {
 	return nil
 }
 
-func inboundProject(projects []config.BugProjectConfig, event gateway.InboundEvent) config.BugProjectConfig {
-	matching := []config.BugProjectConfig{}
-	enabled := []config.BugProjectConfig{}
-	for _, project := range projects {
-		if project.Enabled {
-			enabled = append(enabled, project)
-			if slices.Contains(project.FeishuChatIDs, event.ChatID) {
-				matching = append(matching, project)
-			}
-		}
-	}
-	if len(matching) == 1 {
-		return matching[0]
-	}
-	if len(matching) == 0 && event.ChatType == gateway.ChatDirect && len(enabled) == 1 {
-		return enabled[0]
-	}
-	return config.BugProjectConfig{}
-}
-
 func sameWorkspace(a, b string) bool {
 	if a == b {
 		return true
@@ -345,9 +326,14 @@ func sameWorkspace(a, b string) bool {
 }
 
 func mappedProject(projects []config.BugProjectConfig, card store.BugCard, workspace string) (config.BugProjectConfig, bool) {
+	project, ok := ProjectForCard(projects, card)
+	if card.ProjectID != "" || (ok && project.MeegleStoryID != "") {
+		return project, ok
+	}
+	// Space-wide workspaces can provide triage context without assigning a story.
 	var matched config.BugProjectConfig
 	for _, project := range projects {
-		if !project.Enabled || (card.MeegleProjectKey != "" && project.MeegleProjectKey != card.MeegleProjectKey) {
+		if !project.Enabled || project.MeegleStoryID != "" || (card.MeegleProjectKey != "" && project.MeegleProjectKey != card.MeegleProjectKey) {
 			continue
 		}
 		if workspace != "" && workspace != project.WorkspaceRoot {

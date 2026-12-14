@@ -126,8 +126,8 @@ func (b *Bridge) autoBindStory(ctx context.Context, project config.BugProjectCon
 		if existing.MeegleProjectKey != project.MeegleProjectKey || existing.MeegleStoryID != item.LinkedStoryID {
 			continue
 		}
-		if !existing.Enabled {
-			return project, nil
+		if !existing.Enabled || existing.Archived {
+			return config.BugProjectConfig{}, nil
 		}
 		if existing.WorkspaceRoot != "" {
 			return existing, nil
@@ -287,16 +287,27 @@ func (b *Bridge) saveBinding(ctx context.Context, story meegle.StoryInfo, opts b
 		return project.MeegleProjectKey == story.ProjectKey && project.MeegleStoryID == story.WorkItemID
 	})
 	if index < 0 && opts.chatID != "" {
-		index = slices.IndexFunc(cfg.Projects, func(project config.BugProjectConfig) bool {
-			return slices.Contains(project.FeishuChatIDs, opts.chatID)
-		})
+		// Upgrade only a unique legacy binding in this space. A chat may
+		// legitimately own multiple different stories, even in one repo.
+		for i, candidate := range cfg.Projects {
+			if candidate.Archived || candidate.MeegleStoryID != "" ||
+				(candidate.MeegleProjectKey != "" && candidate.MeegleProjectKey != story.ProjectKey) ||
+				!slices.Contains(candidate.FeishuChatIDs, opts.chatID) {
+				continue
+			}
+			if index >= 0 {
+				index = -1
+				break
+			}
+			index = i
+		}
 	}
 	var project config.BugProjectConfig
 	if index >= 0 {
 		project = cfg.Projects[index]
 		// A manual binding or disable during the resolver command takes precedence.
 		if opts.automatic {
-			if !project.Enabled {
+			if !project.Enabled || project.Archived {
 				return config.BugProjectConfig{}, nil
 			}
 			if project.WorkspaceRoot != "" {
@@ -306,10 +317,6 @@ func (b *Bridge) saveBinding(ctx context.Context, story meegle.StoryInfo, opts b
 	} else {
 		digest := sha256.Sum256([]byte(story.ProjectKey + "\x00" + story.WorkItemID))
 		project.ID = fmt.Sprintf("project_%x", digest[:12])
-	}
-	if (project.MeegleProjectKey != "" && project.MeegleProjectKey != story.ProjectKey) ||
-		(project.MeegleStoryID != "" && project.MeegleStoryID != story.WorkItemID) {
-		project.WorkspaceRoot, project.TargetBranch, project.BoundRepos = "", "", nil
 	}
 	project.Name = cmp.Or(story.ProjectName, project.Name, story.Name)
 	project.MeegleProjectKey, project.MeegleSimpleName = story.ProjectKey, story.SimpleName
@@ -371,6 +378,30 @@ func selectBindingWorkspace(project *config.BugProjectConfig, workspaceRoot stri
 			return
 		}
 	}
+}
+
+func (b *Bridge) ArchiveProject(ctx context.Context, projectID string, archived bool) (config.BugProjectConfig, error) {
+	if strings.TrimSpace(projectID) == "" {
+		return config.BugProjectConfig{}, fmt.Errorf("%w: projectId is required", errInvalidBinding)
+	}
+	b.configMu.Lock()
+	defer b.configMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return config.BugProjectConfig{}, err
+	}
+	cfg := b.currentConfig()
+	index := slices.IndexFunc(cfg.Projects, func(p config.BugProjectConfig) bool { return p.ID == projectID })
+	if index < 0 {
+		return config.BugProjectConfig{}, fmt.Errorf("%w: project %q", errBindingNotFound, projectID)
+	}
+	if cfg.Projects[index].Archived != archived {
+		cfg.Projects = slices.Clone(cfg.Projects)
+		cfg.Projects[index].Archived = archived
+		if _, err := b.saveConfig(cfg); err != nil {
+			return config.BugProjectConfig{}, err
+		}
+	}
+	return snapshotProject(cfg.Projects[index]), nil
 }
 
 func (b *Bridge) UnbindProject(ctx context.Context, req UnbindRequest) (UnbindResult, error) {

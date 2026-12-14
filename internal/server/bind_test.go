@@ -1,14 +1,17 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -157,9 +160,129 @@ func TestSyncAutoBindsLinkedStoryAndReusesWorkspace(t *testing.T) {
 		t.Fatalf("cards = %+v, %v", cards, err)
 	}
 	for _, card := range cards {
-		if card.WorkspaceRoot != workspace || card.BoundaryVerdict != store.BoundaryNeedsHuman {
+		if card.WorkspaceRoot != workspace || card.BoundaryVerdict != store.BoundaryNeedsHuman ||
+			card.ProjectID != project.ID || card.MeegleStoryID != "42" || card.MeegleStoryName != "Checkout story" {
 			t.Errorf("unmapped or untriaged card = %+v", card)
 		}
+	}
+}
+
+func TestSharedChatBindingsAndBugContext(t *testing.T) {
+	b := bridgeFixture(t)
+	ctx := t.Context()
+	post(t, b, "/api/bugs/config", `{"projects":[]}`, http.StatusOK)
+	space := meegle.ProjectInfo{ProjectKey: "web", Name: "Web"}
+	root := t.TempDir()
+	bind := func(storyID, name, chat string) config.BugProjectConfig {
+		t.Helper()
+		project, err := b.saveBinding(ctx, space.Story(storyID, name), bindingOptions{chatID: chat, workspaceRoot: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return project
+	}
+	first := bind("10", "Cart", "shared")
+	second := bind("20", "Checkout", "shared")
+	again := bind("10", "Cart", "cart-only")
+	if first.ID == second.ID || first.ID != again.ID || len(b.ListProjects()) != 2 ||
+		!slices.Equal(again.FeishuChatIDs, []string{"shared", "cart-only"}) {
+		t.Fatalf("shared bindings = %+v", b.ListProjects())
+	}
+	for _, tc := range []struct{ id, chat, story, stored, want string }{
+		{"linked", "cart-only", "20", first.ID, second.ID},
+		{"unknown-link", "cart-only", "30", "", ""},
+		{"chat", "cart-only", "", "", first.ID},
+		{"ambiguous", "shared", "", "", ""},
+		{"unbound", "other", "", "", ""},
+		{"shared-repo", "", "", "", ""},
+	} {
+		addCard(t, b, store.BugCard{
+			ID: tc.id, SourceChatID: tc.chat, WorkspaceRoot: root, MeegleProjectKey: space.ProjectKey,
+			MeegleStoryID: tc.story, ProjectID: tc.stored,
+		})
+		got, err := b.ShowBug(ctx, ShowBugRequest{ID: tc.id})
+		if err != nil || (tc.want == "" && got.Project != nil) ||
+			(tc.want != "" && (got.Project == nil || got.Project.ID != tc.want)) {
+			t.Errorf("show %s = %+v, %v", tc.id, got.Project, err)
+		}
+	}
+}
+
+func TestArchiveProjectHTTPAndEvents(t *testing.T) {
+	b := bridgeFixture(t)
+	const route = "/api/bugs/projects/archive"
+	const projects = `{"projects":[{"id":"cart","name":"Cart","meegleProjectKey":"web","meegleStoryId":"10",
+		"feishuChatIds":["team"],"repoRole":"frontend","deliveryMode":"local_only","enabled":true%v}]}`
+	initial := post(t, b, "/api/bugs/config", fmt.Sprintf(projects, ""), http.StatusOK)
+	if strings.Contains(initial.Body.String(), `"archived"`) {
+		t.Fatalf("old configuration gained an explicit archive flag: %s", initial.Body)
+	}
+	addCard(t, b, store.BugCard{
+		ID: "history", SourceType: store.SourceMeegle, MeegleProjectKey: "web", MeegleWorkItemID: "1",
+		ProjectID: "cart", MeegleStoryID: "10", MeegleStoryName: "Cart", ColumnStatus: store.ColumnResolved,
+	})
+	for _, body := range []string{`{}`, `{"archived":true}`, `{"projectId":" ","archived":false}`,
+		`{"projectId":"cart"}`, `{"projectId":"cart","archived":null}`, `{"projectId":"cart","archived":"true"}`} {
+		post(t, b, route, body, http.StatusBadRequest)
+	}
+	post(t, b, route, `{"projectId":"missing","archived":true}`, http.StatusNotFound)
+	listener := httptest.NewServer(b.Handler())
+	defer listener.Close()
+	client := http.Client{Timeout: 5 * time.Second}
+	stream, err := client.Get(listener.URL + "/api/bugs/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Body.Close()
+	reader := bufio.NewReader(stream.Body)
+	before := readSnapshot(t, reader)
+	for _, archived := range []bool{true, false} {
+		body := fmt.Sprintf(`{"projectId":"cart","archived":%t}`, archived)
+		changed := b.changes()
+		got := responseAs[config.BugProjectConfig](t, post(t, b, route, body, http.StatusOK))
+		select {
+		case <-changed:
+		default:
+			t.Fatal("archive change did not notify overview listeners")
+		}
+		if got.ID != "cart" || got.Archived != archived || !got.Enabled || !slices.Equal(got.FeishuChatIDs, []string{"team"}) {
+			t.Fatalf("updated project = %+v", got)
+		}
+		saved, err := config.Load()
+		if err != nil || len(saved.Projects) != 1 || saved.Projects[0].Archived != archived {
+			t.Fatalf("saved config = %+v, %v", saved, err)
+		}
+		after := readSnapshot(t, reader)
+		if len(after.Projects) != 1 || !reflect.DeepEqual(after.Projects[0], got) ||
+			after.Counts.Resolved != 1 || !reflect.DeepEqual(before.Cards, after.Cards) {
+			t.Fatalf("overview after archive=%t: %+v", archived, after)
+		}
+		shown, err := b.ShowBug(t.Context(), ShowBugRequest{ID: "history"})
+		if err != nil || shown.Project == nil || shown.Project.Archived != archived {
+			t.Fatalf("historical project missing = %+v, %v", shown.Project, err)
+		}
+		changed = b.changes()
+		post(t, b, route, body, http.StatusOK)
+		select {
+		case <-changed:
+			t.Fatal("identical archive request published another change")
+		default:
+		}
+	}
+	patched := responseAs[config.Config](t, post(t, b, "/api/bugs/config", fmt.Sprintf(projects, `,"archived":true`), http.StatusOK))
+	if !patched.Projects[0].Archived || !readSnapshot(t, reader).Projects[0].Archived {
+		t.Fatalf("archive via config = %+v", patched)
+	}
+	queries := 0
+	b.meegle = pollClient(func(context.Context) { queries++ })
+	b.ownerCommandMessage(t.Context(), nil, "team", "sync", "")
+	full := responseAs[SyncResult](t, post(t, b, "/api/bugs/sync", "", http.StatusOK))
+	if queries != 0 || full.Summary.Projects != 0 || len(full.Summary.Errors) != 0 {
+		t.Fatalf("archived project was polled: %+v, queries = %d", full.Summary, queries)
+	}
+	targeted := responseAs[SyncResult](t, post(t, b, "/api/bugs/sync", `{"projectId":"cart"}`, http.StatusOK))
+	if queries != 1 || targeted.Summary.Projects != 1 || len(targeted.Summary.Errors) != 0 || !targeted.Snapshot.Projects[0].Archived {
+		t.Fatalf("explicit sync = %+v, queries = %d", targeted, queries)
 	}
 }
 

@@ -155,6 +155,7 @@ func TestBugProjectCRUD(t *testing.T) {
 	want.OwnedPaths = []string{}
 	want.MeegleRoleHints = nil
 	want.Enabled = false
+	want.Archived = true
 	requireNoError(t, s.UpdateBugProject(ctx, want))
 	projects, err := s.ListBugProjects(ctx)
 	requireNoError(t, err)
@@ -176,6 +177,9 @@ func TestBugCardCRUD(t *testing.T) {
 		SourceChatID:          "oc_team",
 		SourceMessageID:       "om_report",
 		MeegleProjectKey:      "project_key",
+		MeegleStoryID:         "42",
+		MeegleStoryName:       "Checkout",
+		ProjectID:             "checkout",
 		MeegleWorkItemID:      "123456",
 		MeegleURL:             "https://example.com/bugs/123456",
 		Title:                 "'Save' button doesn't align",
@@ -212,6 +216,7 @@ func TestBugCardCRUD(t *testing.T) {
 	}
 
 	want.ColumnStatus = ColumnPendingVerify
+	want.MeegleStoryID, want.MeegleStoryName, want.ProjectID = "43", "Cart", "cart"
 	want.EvidenceRefs = append(want.EvidenceRefs, "file:src/button.css")
 	want.DecisionQuestions = []string{}
 	want.ExternalSyncStatus = SyncSynced

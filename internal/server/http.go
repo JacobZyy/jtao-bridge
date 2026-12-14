@@ -49,6 +49,7 @@ func (b *Bridge) Handler() http.Handler {
 	})
 	mux.HandleFunc("POST /api/bugs/config", b.updateConfig)
 	mux.HandleFunc("POST /api/bugs/projects/bind", b.bindBugProject)
+	mux.HandleFunc("POST /api/bugs/projects/archive", b.archiveBugProject)
 	mux.HandleFunc("POST /api/bugs/projects/unbind", b.unbindBugProject)
 	mux.HandleFunc("POST /api/bot/toggle", b.toggleBot)
 	mux.HandleFunc("POST /api/bot/register/start", b.startBotRegistration)
@@ -220,6 +221,22 @@ func (b *Bridge) bindBugProject(w http.ResponseWriter, r *http.Request) {
 	}
 	result, err := b.BindProject(r.Context(), req)
 	writeResult(w, result, err)
+}
+
+func (b *Bridge) archiveBugProject(w http.ResponseWriter, r *http.Request) {
+	req, ok := readRequest[struct {
+		ProjectID string `json:"projectId"`
+		Archived  *bool  `json:"archived"`
+	}](w, r, false)
+	if !ok {
+		return
+	}
+	if req.Archived == nil {
+		writeError(w, http.StatusBadRequest, errors.New("archived is required"))
+		return
+	}
+	project, err := b.ArchiveProject(r.Context(), req.ProjectID, *req.Archived)
+	writeResult(w, project, err)
 }
 
 func (b *Bridge) unbindBugProject(w http.ResponseWriter, r *http.Request) {

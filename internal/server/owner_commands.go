@@ -64,7 +64,7 @@ func (b *Bridge) ownerCommandMessage(ctx context.Context, adapter gateway.Channe
 	case "sync":
 		var summary bug.SyncSummary
 		for _, project := range b.chatProjects(chatID) {
-			if !project.Enabled {
+			if !project.Enabled || project.Archived {
 				continue
 			}
 			result := b.syncBoundProject(ctx, project.ID)
@@ -83,6 +83,8 @@ func (b *Bridge) ownerCommandMessage(ctx context.Context, adapter gateway.Channe
 			description := describeProject(project)
 			if !project.Enabled {
 				description += " · disabled"
+			} else if project.Archived {
+				description += " · archived"
 			}
 			descriptions = append(descriptions, description)
 		}

@@ -69,6 +69,7 @@ type BugProjectConfig struct {
 	MeegleResolveFieldKey string       `json:"meegleResolveFieldKey"`
 	MeegleRoleHints       []string     `json:"meegleRoleHints,omitempty"`
 	Enabled               bool         `json:"enabled"`
+	Archived              bool         `json:"archived,omitempty"`
 }
 
 // ProjectMapping is the project configuration shared by a story and its repositories.

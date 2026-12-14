@@ -139,6 +139,26 @@ func initialize(ctx context.Context, db *sql.DB) error {
 	if _, err := tx.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("create tables: %w", err)
 	}
+	// CREATE TABLE IF NOT EXISTS leaves existing tables untouched. Check each
+	// column independently so older and partially upgraded boards both work.
+	for _, column := range []struct{ table, name, definition string }{
+		{"bug_cards", "meegle_story_id", "TEXT NOT NULL DEFAULT ''"},
+		{"bug_cards", "meegle_story_name", "TEXT NOT NULL DEFAULT ''"},
+		{"bug_cards", "project_id", "TEXT NOT NULL DEFAULT ''"},
+		{"bug_projects", "archived", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?) WHERE name = ?)",
+			column.table, column.name).Scan(&exists); err != nil {
+			return fmt.Errorf("inspect %s.%s: %w", column.table, column.name, err)
+		}
+		if !exists {
+			stmt := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", column.table, column.name, column.definition)
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("add %s.%s: %w", column.table, column.name, err)
+			}
+		}
+	}
 	return tx.Commit()
 }
 

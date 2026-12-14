@@ -1,9 +1,73 @@
 package store
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"testing"
+
+	"github.com/JacobZyy/jtao-bridge/internal/config"
 )
+
+func TestMigrateBugAttribution(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "existing.db")
+	s := openTestStore(t, path)
+	requireNoError(t, s.CreateBugProject(ctx, config.BugProjectConfig{ID: "web", Enabled: true}))
+	requireNoError(t, s.CreateBugCard(ctx, BugCard{
+		ID: "local", SourceType: SourceLarkIM, SourceChatID: "team", Title: "Original",
+		MeegleProjectKey: "web", MeegleWorkItemID: "12", ColumnStatus: ColumnPendingVerify,
+	}))
+	link := BugWorkItemLink{BugID: "local", WorkspacePath: "/repo", WorkItemID: "fix"}
+	requireNoError(t, s.CreateBugWorkItemLink(ctx, link))
+	// Recreate a populated pre-migration board, including its link and unique index.
+	_, err := s.db.ExecContext(ctx, `
+		ALTER TABLE bug_cards DROP COLUMN meegle_story_id;
+		ALTER TABLE bug_cards DROP COLUMN meegle_story_name;
+		ALTER TABLE bug_cards DROP COLUMN project_id;
+		ALTER TABLE bug_projects DROP COLUMN archived;`)
+	requireNoError(t, err)
+	requireNoError(t, s.Close())
+
+	s = openTestStore(t, path)
+	project, err := s.GetBugProject(ctx, "web")
+	requireNoError(t, err)
+	assertEqual(t, project.Archived, false)
+	card, err := s.GetBugCard(ctx, "local")
+	requireNoError(t, err)
+	assertEqual(t, card.MeegleStoryID, "")
+	assertEqual(t, card.MeegleStoryName, "")
+	assertEqual(t, card.ProjectID, "")
+	incoming := BugCard{
+		ID: "import", SourceType: SourceMeegle, Title: "Remote",
+		MeegleProjectKey: "web", MeegleWorkItemID: "12", ColumnStatus: ColumnTriaging,
+		BoundaryVerdict: BoundaryUnknown, ExternalSyncStatus: SyncNotSynced,
+		MeegleStoryID: "42", MeegleStoryName: "Cart", ProjectID: "cart",
+	}
+	for _, wantChange := range []bool{true, false} {
+		created, updated, err := s.UpsertMeegleBugCard(ctx, incoming)
+		requireNoError(t, err)
+		assertEqual(t, created, false)
+		assertEqual(t, updated, wantChange)
+	}
+	requireNoError(t, s.Close())
+
+	s = openTestStore(t, path)
+	board, err := s.ListBugBoard(ctx)
+	requireNoError(t, err)
+	assertEqual(t, len(board), 1)
+	assertEqual(t, board[0].LinkedWorkItems, []BugWorkItemLink{link})
+	assertEqual(t, board[0].ID, card.ID)
+	assertEqual(t, board[0].Title, card.Title)
+	assertEqual(t, board[0].ColumnStatus, card.ColumnStatus)
+	assertEqual(t, board[0].SourceChatID, card.SourceChatID)
+	data, err := json.Marshal(board[0])
+	requireNoError(t, err)
+	var fields map[string]any
+	requireNoError(t, json.Unmarshal(data, &fields))
+	assertEqual(t, fields["meegleStoryId"], "42")
+	assertEqual(t, fields["meegleStoryName"], "Cart")
+	assertEqual(t, fields["projectId"], "cart")
+}
 
 func TestUpstreamReassignment(t *testing.T) {
 	s := openTestStore(t, filepath.Join(t.TempDir(), "bugs.db"))

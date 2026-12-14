@@ -1,11 +1,17 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/png"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -142,5 +148,232 @@ func TestBugReadsWhenUpstreamIsOffline(t *testing.T) {
 	w = request(t, b, "GET", "/api/bugs/resolve-fields?bugId=bug", "", http.StatusBadGateway)
 	if !strings.Contains(responseAs[map[string]string](t, w)["error"], "offline") {
 		t.Fatalf("field discovery error = %s", w.Body)
+	}
+}
+
+func stubImageDownload(t *testing.T, b *Bridge, download func(src, dest string) error) {
+	t.Helper()
+	b.meegle = meegle.New("", testRunner(func(_ context.Context, binary string, args ...string) ([]byte, []byte, error) {
+		if binary != "meegle" || len(args) != 10 || !slices.Equal(args, []string{
+			"attachment", "+download", args[2], "--project-key", "frontend", "--work-item-id", "42",
+			"--output", args[8], "--overwrite",
+		}) {
+			t.Fatalf("unexpected command %q %q", binary, args)
+		}
+		return nil, nil, download(args[2], args[8])
+	}))
+}
+
+func TestBugImageServesAndCachesBySource(t *testing.T) {
+	b := bridgeFixture(t)
+	addCard(t, b, store.BugCard{
+		ID: "../bug-1", MeegleProjectKey: "frontend", MeegleWorkItemID: "42",
+		Description: `![a](http://img.test/a) <!-- ![](https://img.test/hidden) --> <img src="http://img.test/a">
+			![](file:///local) <img src="https://img.test/b?x=1&amp;y=2">`,
+	})
+	var screenshot bytes.Buffer
+	if err := png.Encode(&screenshot, image.NewRGBA(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	var calls []string
+	stubImageDownload(t, b, func(src, dest string) error {
+		calls = append(calls, src)
+		return os.WriteFile(dest, screenshot.Bytes(), 0o600)
+	})
+	const route = "/api/bugs/image?bugId=..%2Fbug-1&index=1"
+	for range 2 {
+		w := request(t, b, "GET", route, "", http.StatusOK)
+		if w.Header().Get("Content-Type") != "image/png" || w.Header().Get("X-Content-Type-Options") != "nosniff" ||
+			w.Header().Get("Cache-Control") != "private, max-age=300" || !bytes.Equal(w.Body.Bytes(), screenshot.Bytes()) {
+			t.Fatalf("unexpected screenshot response: %v, %d bytes", w.Header(), w.Body.Len())
+		}
+	}
+	const original = "https://img.test/b?x=1&y=2"
+	if !slices.Equal(calls, []string{original}) {
+		t.Fatalf("downloads = %q", calls)
+	}
+	path := filepath.Join(filepath.Dir(os.Getenv("JTAO_BRIDGE_DB")), "bug-images", "___bug-1", "img-1")
+	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, screenshot.Bytes()) {
+		t.Fatalf("cached image = %d bytes, %v", len(data), err)
+	}
+	// Even a different raster image must not be reused with the old digest.
+	if err := os.WriteFile(path, []byte("GIF89a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if w := request(t, b, "GET", route, "", http.StatusOK); !bytes.Equal(w.Body.Bytes(), screenshot.Bytes()) {
+		t.Fatal("served changed cache bytes")
+	}
+
+	card, err := b.db.GetBugCard(t.Context(), "../bug-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	card.Description = "![](http://img.test/a) ![](https://img.test/replacement)"
+	if err := b.db.UpdateBugCard(t.Context(), card); err != nil {
+		t.Fatal(err)
+	}
+	request(t, b, "GET", route, "", http.StatusOK)
+	if !slices.Equal(calls, []string{original, original, "https://img.test/replacement"}) {
+		t.Fatalf("downloads after editing description = %q", calls)
+	}
+}
+
+func TestBugImageRejectsCacheSymlinks(t *testing.T) {
+	for _, name := range []string{"bug-images", "bug-images/bug", "bug-images/bug/img-0"} {
+		t.Run(name, func(t *testing.T) {
+			b := bridgeFixture(t)
+			addCard(t, b, store.BugCard{ID: "bug", MeegleProjectKey: "frontend", MeegleWorkItemID: "42", Description: "![](https://img.test/a)"})
+			stubImageDownload(t, b, func(_, _ string) error {
+				t.Fatal("attempted download through a symlink")
+				return nil
+			})
+			link := filepath.Join(filepath.Dir(os.Getenv("JTAO_BRIDGE_DB")), name)
+			if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(t.TempDir(), link); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			request(t, b, "GET", "/api/bugs/image?bugId=bug&index=0", "", http.StatusBadGateway)
+		})
+	}
+}
+
+func TestBugImageReplacementPreservesOpenStream(t *testing.T) {
+	b := bridgeFixture(t)
+	card := store.BugCard{ID: "bug", MeegleProjectKey: "frontend", MeegleWorkItemID: "42"}
+	const first = "https://img.test/first"
+	stubImageDownload(t, b, func(src, dest string) error {
+		if src == first {
+			if err := os.WriteFile(dest, []byte("GIF89a"), 0o600); err != nil {
+				return err
+			}
+			return os.Truncate(dest, 10<<20)
+		}
+		return os.WriteFile(dest, []byte("GIF87a"), 0o600)
+	})
+	stream, err := b.openBugImage(t.Context(), card, 0, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	replacement, err := b.openBugImage(t.Context(), card, 0, "https://img.test/second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacement.Close()
+	header := make([]byte, 6)
+	if _, err := stream.Read(header); err != nil || string(header) != "GIF89a" || stream.size != 10<<20 {
+		t.Fatalf("original stream = %q, size = %d, %v", header, stream.size, err)
+	}
+}
+
+func TestBugImageRejectsInvalidRequests(t *testing.T) {
+	b := bridgeFixture(t)
+	addCard(t, b, store.BugCard{ID: "bug", MeegleProjectKey: "frontend", MeegleWorkItemID: "42", Description: "![](https://img.test/one)"})
+	addCard(t, b, store.BugCard{ID: "local", Description: "![](https://img.test/local)"})
+	b.meegle = meegle.New("", testRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		t.Fatalf("unexpected upstream call %q", args)
+		return nil, nil, nil
+	}))
+	const route = "/api/bugs/image?"
+	for _, query := range []string{
+		"index=0", "bugId=bug", "bugId=bug&index=", "bugId=bug&index=-1", "bugId=bug&index=1.5",
+		"bugId=bug&index=abc", "bugId=bug&index=0&index=1", "bugId=bug&index=0&url=https://other.test/a",
+	} {
+		request(t, b, "GET", route+query, "", http.StatusBadRequest)
+	}
+	request(t, b, "GET", route+"bugId=missing&index=0", "", http.StatusNotFound)
+	request(t, b, "GET", route+"bugId=local&index=0", "", http.StatusNotFound)
+	post(t, b, route+"bugId=bug&index=0", "{}", http.StatusMethodNotAllowed)
+}
+
+func TestBugImageUsesLiveDetailForMissingIndex(t *testing.T) {
+	b := bridgeFixture(t)
+	addCard(t, b, store.BugCard{ID: "bug", MeegleProjectKey: "frontend", MeegleWorkItemID: "42", Description: "![](https://img.test/1)"})
+	downloads := 0
+	b.meegle = meegle.New("", testRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		switch strings.Join(args[:2], " ") {
+		case "workitem get":
+			return []byte(`{"data":{"work_item_attribute":{"work_item_status":{"key":"OPEN"},
+				"description":"![](https://img.test/1) ![](https://img.test/2) ![](https://img.test/2) ![](https://img.test/3) ![](https://img.test/4) ![](https://img.test/5)"}}}`), nil, nil
+		case "workitem meta-fields", "comment list":
+			return []byte(`{"data":{"list":[]}}`), nil, nil
+		case "attachment +download":
+			downloads++
+			if args[2] != "https://img.test/5" {
+				t.Fatalf("unexpected live source %q", args[2])
+			}
+			return nil, nil, os.WriteFile(args[8], []byte("GIF89a"), 0o600)
+		default:
+			t.Fatalf("unexpected command %q", args)
+			return nil, nil, nil
+		}
+	}))
+	const route = "/api/bugs/image?bugId=bug&index="
+	w := request(t, b, "GET", route+"4", "", http.StatusOK)
+	request(t, b, "GET", route+"5", "", http.StatusNotFound)
+	if downloads != 1 || w.Body.String() != "GIF89a" || w.Header().Get("Content-Type") != "image/gif" {
+		t.Fatalf("live image = %q, headers = %v, downloads = %d", w.Body, w.Header(), downloads)
+	}
+}
+
+func TestBugImageRejectsBadDownloads(t *testing.T) {
+	for _, tc := range []struct {
+		name, content string
+		status        int
+	}{
+		{"svg", `<svg xmlns="http://www.w3.org/2000/svg"></svg>`, http.StatusUnsupportedMediaType},
+		{"html", "<!DOCTYPE html><html>login</html>", http.StatusUnsupportedMediaType},
+		{"text", "not an image", http.StatusUnsupportedMediaType},
+		{"empty", "", http.StatusBadGateway},
+		{"oversized", "GIF89a", http.StatusBadGateway},
+		{"failed", "GIF89a", http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := bridgeFixture(t)
+			addCard(t, b, store.BugCard{ID: "bug", MeegleProjectKey: "frontend", MeegleWorkItemID: "42", Description: "![](https://img.test/fake.png?secret)"})
+			stubImageDownload(t, b, func(_, dest string) error {
+				if err := os.WriteFile(dest, []byte(tc.content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				switch tc.name {
+				case "oversized":
+					return os.Truncate(dest, (10<<20)+1)
+				case "failed":
+					return errors.New("secret download error")
+				}
+				return nil
+			})
+			w := request(t, b, "GET", "/api/bugs/image?bugId=bug&index=0", "", tc.status)
+			if strings.Contains(w.Body.String(), "secret") || w.Header().Get("Content-Type") != "application/json" {
+				t.Fatalf("unsafe error response: %v %s", w.Header(), w.Body)
+			}
+			dir := filepath.Join(filepath.Dir(os.Getenv("JTAO_BRIDGE_DB")), "bug-images", "bug")
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Fatalf("rejected download left cache entries %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestBugImageMIME(t *testing.T) {
+	for header, want := range map[string]string{
+		"\x89PNG\r\n\x1a\n":            "image/png",
+		"\xff\xd8\xff":                 "image/jpeg",
+		"GIF87a":                       "image/gif",
+		"RIFF\x10\x00\x00\x00WEBPVP8L": "image/webp",
+		"\x00\x00\x00\x10ftypavif\x00\x00\x00\x00":     "image/avif",
+		"\x00\x00\x00\x14ftypmif1\x00\x00\x00\x00avif": "image/avif",
+		"\x00\x00\x00\x10ftypmif1avif":                 "",
+		"\x00\x00\x00\x10ftypmif1\x00\x00\x00\x00avif": "",
+		"BM":                    "image/bmp",
+		"\x00\x00\x01\x00":      "",
+		"<!--ftypavif--><svg/>": "",
+		"\x00\x00\x00\x10ftypmp42\x00\x00\x00\x00": "",
+	} {
+		if got := bugImageMIME([]byte(header)); got != want {
+			t.Errorf("MIME for %q = %q, want %q", header, got, want)
+		}
 	}
 }

@@ -186,6 +186,12 @@ Entering `fixing` through a move or dispatch attempts the linked Meegle item's `
 
 Returns `{ "ok": true, "card": BugCardRecord, "detail"?: BugMeegleDetail, "detailError"?: string }` for a local card ID. The card includes its linked work items. For a linked Meegle issue, `detail` includes the current status, people, story, description, images, display fields and comments. If the upstream read fails, the bridge still returns HTTP 200 with the local card and `detailError`. An unlinked card needs no upstream read.
 
+### `GET /api/bugs/image?bugId=<id>&index=<n>`
+
+Streams a screenshot for a local card linked to Meegle. The zero-based index follows the first occurrence of each HTTP(S) image URL in the stored description. If the index is missing there, the bridge checks the live detail at the same index. A caller-supplied `url` or an invalid index returns HTTP 400. A missing card or screenshot returns HTTP 404.
+
+The bridge caches images up to 10 MiB each under `bug-images/<sanitizedBugID>/img-<index>` beside the database. It checks the bytes for PNG, JPEG, GIF, WebP, AVIF or BMP and sends `X-Content-Type-Options: nosniff` and `Cache-Control: private, max-age=300`. Unsupported formats return HTTP 415. Failed, empty or oversized downloads return HTTP 502.
+
 ### `GET /api/bugs/resolve-fields?bugId=<id>`
 
 Returns `{ "ok": true, "bugId": string, "targetStateKey": "RESOLVED", "targetStateName": "已解决", "fields": BugResolveFieldSpec[] }`. Each unfinished field includes `fieldKey`, `fieldName`, `fieldType`, `required`, `currentValue` and `options`. Each option has an `id`, a `label` and nested `children`. Cards without a linked issue return `fields: []`. An upstream lookup failure returns HTTP 502 with an `error` message.

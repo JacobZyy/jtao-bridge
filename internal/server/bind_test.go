@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -33,6 +34,11 @@ const (
 )
 
 func bindMeegle(t *testing.T) *meegle.Client {
+	t.Helper()
+	return bindMeegleWithBugQuery(t, nil)
+}
+
+func bindMeegleWithBugQuery(t *testing.T, onBugQuery func()) *meegle.Client {
 	t.Helper()
 	return meegle.New("", testRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
 		params := args[len(args)-1]
@@ -64,6 +70,9 @@ func bindMeegle(t *testing.T) *meegle.Client {
 			case strings.Contains(req.MQL, "`frontend`.`story` WHERE `name` LIKE '%Checkout story%'"):
 				response = `{"data":{"list":[{"count":1,"group_infos":[{"rows":[{"work_item_id":42,"name":"Checkout story"}]}]}]}}`
 			case req.ProjectKey == "frontend" && strings.Contains(req.MQL, "`frontend`.`issue` WHERE `_field_linked_story` = 'Checkout story'"):
+				if onBugQuery != nil {
+					onBugQuery()
+				}
 				response = `{"data":{"list":[{"count":1,"group_infos":[{"rows":[{"work_item_id":99,"name":"Broken checkout"}]}]}]}}`
 			default:
 				return nil, nil, fmt.Errorf("unexpected Meegle query %s", req.MQL)
@@ -334,6 +343,116 @@ func TestRepoResolverFixtureProcess(t *testing.T) {
 	os.Exit(0)
 }
 
+func bindGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "git", args...)
+	cmd.Dir = dir
+	// Keep inherited Git directory and index overrides out of the fixture.
+	for _, key := range []string{"PATH", "HOME", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL"} {
+		cmd.Env = append(cmd.Env, key+"="+os.Getenv(key))
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func bindRepoFixture(t *testing.T, b *Bridge) string {
+	t.Helper()
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	origin, repo := filepath.Join(dir, "origin.git"), filepath.Join(dir, "web")
+	input := repoResolverFixture(t, b, resolver.ResolvedRepo{
+		Name: "web", Branch: "release/42", RepoRole: config.RepoRoleFrontend, LocalPath: repo,
+	})
+	// Expose only Git on the resolver fixture's isolated PATH.
+	if err := os.Symlink(git, filepath.Join(filepath.Dir(input), "git")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	bindGit(t, dir, "init", "--bare", "-b", "main", origin)
+	tree := bindGit(t, origin, "mktree")
+	base := bindGit(t, origin, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit-tree", tree, "-m", "base")
+	bindGit(t, origin, "update-ref", "refs/heads/main", base)
+	bindGit(t, dir, "clone", origin, repo)
+	// A successful bind must fetch this branch, which did not exist at clone time.
+	bindGit(t, origin, "branch", "release/42", "main")
+	return repo
+}
+
+func TestBindProjectSwitchesBeforeSync(t *testing.T) {
+	b := bridgeFixture(t)
+	repo := bindRepoFixture(t, b)
+	var branchAtSync string
+	b.meegle = bindMeegleWithBugQuery(t, func() {
+		branchAtSync = bindGit(t, repo, "branch", "--show-current")
+	})
+	w := post(t, b, "/api/bugs/projects/bind", `{"projectKey":"frontend","storyId":"42"}`, http.StatusOK)
+	result := responseAs[BindResult](t, w)
+	if branchAtSync != "release/42" || result.SyncSummary == nil || result.SyncSummary.Created != 1 || len(result.SyncSummary.Errors) != 0 {
+		t.Fatalf("branch at sync = %q, summary = %+v", branchAtSync, result.SyncSummary)
+	}
+	if upstream := bindGit(t, repo, "rev-parse", "--abbrev-ref", "@{upstream}"); upstream != "origin/release/42" {
+		t.Fatalf("upstream = %q", upstream)
+	}
+	if len(result.BranchSwitches) != 1 || result.BranchSwitches[0].Status != resolver.BranchSwitched ||
+		result.BranchSwitches[0].PreviousBranch != "main" || result.BranchSwitches[0].Branch != "release/42" ||
+		result.BranchSwitches[0].Warning != "" || !strings.Contains(result.Message, "\nweb · switched to release/42\nSync processed") {
+		t.Fatalf("HTTP bind = %s", w.Body)
+	}
+}
+
+func TestBindProjectPreservesDirtyTreeAndWarns(t *testing.T) {
+	b := bridgeFixture(t)
+	repo := bindRepoFixture(t, b)
+	b.meegle = bindMeegle(t)
+	path := filepath.Join(repo, "draft")
+	if err := os.WriteFile(path, []byte("local work"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := b.BindProject(t.Context(), BindRequest{ProjectKey: "frontend", StoryID: "42"})
+	if err != nil || result.SyncSummary == nil || result.SyncSummary.Created != 1 || len(result.SyncSummary.Errors) != 0 {
+		t.Fatalf("bind with dirty tree = %+v, %v", result, err)
+	}
+	if len(result.BranchSwitches) != 1 || result.BranchSwitches[0].Status != resolver.BranchSkipped ||
+		!strings.Contains(result.BranchSwitches[0].Warning, "dirty") ||
+		!strings.Contains(result.Message, "Warning · web · skipped release/42") ||
+		!strings.Contains(result.Message, result.BranchSwitches[0].Warning) {
+		t.Fatalf("missing branch warning = %+v", result)
+	}
+	if branch := bindGit(t, repo, "branch", "--show-current"); branch != "main" {
+		t.Fatalf("dirty repository switched to %q", branch)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "local work" {
+		t.Fatalf("draft = %q, %v", data, err)
+	}
+}
+
+func TestOnlyManualBindSwitchesEvenWithoutSync(t *testing.T) {
+	b := bridgeFixture(t)
+	repo := bindRepoFixture(t, b)
+	b.meegle = bindMeegle(t)
+	project, err := b.autoBindStory(t.Context(), config.BugProjectConfig{MeegleProjectKey: "frontend"},
+		meegle.Bug{LinkedStoryID: "42", LinkedStoryName: "Checkout story"})
+	if err != nil || project.WorkspaceRoot != repo || project.TargetBranch != "release/42" {
+		t.Fatalf("auto bind = %+v, %v", project, err)
+	}
+	if branch := bindGit(t, repo, "branch", "--show-current"); branch != "main" {
+		t.Fatalf("auto bind switched to %q", branch)
+	}
+	syncAfterBind := false
+	result, err := b.BindProject(t.Context(), BindRequest{ProjectKey: "frontend", StoryID: "42", SyncAfterBind: &syncAfterBind})
+	if err != nil || result.SyncSummary != nil || len(result.BranchSwitches) != 1 || result.BranchSwitches[0].Status != resolver.BranchSwitched ||
+		bindGit(t, repo, "branch", "--show-current") != "release/42" {
+		t.Fatalf("manual bind without sync = %+v, %v", result, err)
+	}
+}
+
 func TestBindProjectUpsertsStoryAndChat(t *testing.T) {
 	b := bridgeFixture(t)
 	b.meegle = bindMeegle(t)
@@ -563,7 +682,7 @@ func TestOwnerProjectCommands(t *testing.T) {
 	b := bridgeFixture(t)
 	post(t, b, "/api/bugs/config", `{"groupChatMuted":false}`, http.StatusOK)
 	b.meegle = bindMeegle(t)
-	repoResolverFixture(t, b, resolver.ResolvedRepo{Name: "web", RepoRole: config.RepoRoleFrontend, Branch: "release/42", LocalPath: t.TempDir()})
+	bindRepoFixture(t, b)
 	adapter := &ownerCommandAdapter{testListener: testListener{started: make(chan struct{}), stopped: make(chan struct{}), handler: make(chan gateway.EventHandler, 1)}}
 	b.channel = func(config.ChannelMode) (gateway.ChannelAdapter, error) { return adapter, nil }
 	b.serving = true
@@ -601,7 +720,7 @@ func TestOwnerProjectCommands(t *testing.T) {
 	}
 	send("om_unbound", "oc_flow", "ou_owner", "/status", "Use /bind")
 	send("om_no_story", "oc_no_story", "ou_owner", "/bind", "Use /bind <Meegle story URL>")
-	send("om_bind", "oc_flow", "ou_owner", `{"text":"@_user_1 /bind"}`, "Product", "Checkout story", "release/42", "1 created")
+	send("om_bind", "oc_flow", "ou_owner", `{"text":"@_user_1 /bind"}`, "Product", "Checkout story", "web · switched to release/42", "1 created")
 	send("om_bind", "oc_flow", "ou_owner", "/bind")
 	send("om_status", "oc_flow", "ou_owner", "/status", "Product", "Checkout story", "web", "release/42")
 	send("om_sync", "oc_flow", "ou_owner", "/sync", "0 created, 0 updated, 1 unchanged")

@@ -35,9 +35,10 @@ type BindRequest struct {
 }
 
 type BindResult struct {
-	Project     config.BugProjectConfig `json:"project"`
-	SyncSummary *bug.SyncSummary        `json:"syncSummary,omitempty"`
-	Message     string                  `json:"message"`
+	Project        config.BugProjectConfig       `json:"project"`
+	BranchSwitches []resolver.BranchSwitchResult `json:"branchSwitches,omitempty"`
+	SyncSummary    *bug.SyncSummary              `json:"syncSummary,omitempty"`
+	Message        string                        `json:"message"`
 }
 
 type UnbindRequest struct {
@@ -93,7 +94,15 @@ func (b *Bridge) bindProject(ctx context.Context, req BindRequest, adapter gatew
 	if err != nil {
 		return BindResult{}, err
 	}
-	result := BindResult{Project: wireProject(project), Message: "Bound " + describeProject(project)}
+	// Only manual binds change checkouts. Run Git outside configMu, before sync reads the workspaces.
+	result := BindResult{
+		Project:        wireProject(project),
+		BranchSwitches: resolver.SwitchRepoBranches(ctx, project),
+		Message:        "Bound " + describeProject(project),
+	}
+	if branches := describeBranchSwitches(result.BranchSwitches); branches != "" {
+		result.Message += "\n" + branches
+	}
 	if req.SyncAfterBind == nil || *req.SyncAfterBind {
 		summary := b.syncBoundProject(ctx, project.ID)
 		result.SyncSummary = &summary

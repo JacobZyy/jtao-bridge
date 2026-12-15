@@ -12,6 +12,7 @@ import (
 	"github.com/JacobZyy/jtao-bridge/internal/bug"
 	"github.com/JacobZyy/jtao-bridge/internal/config"
 	"github.com/JacobZyy/jtao-bridge/internal/gateway"
+	"github.com/JacobZyy/jtao-bridge/internal/resolver"
 	"github.com/JacobZyy/jtao-bridge/internal/store"
 )
 
@@ -124,6 +125,34 @@ func describeProject(project config.BugProjectConfig) string {
 		}
 	}
 	return fmt.Sprintf("%s · %s (%s) · branch %s", message, name, project.WorkspaceRoot, cmp.Or(project.TargetBranch, "HEAD"))
+}
+
+func describeBranchSwitches(results []resolver.BranchSwitchResult) string {
+	var lines []string
+	for _, r := range results {
+		if r.Branch == "" && r.Warning == "" {
+			continue
+		}
+		var detail string
+		switch r.Status {
+		case resolver.BranchSwitched:
+			detail = "switched to " + r.Branch
+		case resolver.BranchUpdated:
+			detail = "fast-forwarded " + r.Branch
+		case resolver.BranchUpToDate:
+			detail = r.Branch + " is up to date"
+		case resolver.BranchAhead:
+			detail = r.Branch + " is ahead of origin"
+		case resolver.BranchSkipped:
+			detail = "skipped " + r.Branch
+		}
+		line := r.Name + " · " + detail
+		if r.Warning != "" {
+			line = "Warning · " + line + " (" + r.Warning + ")"
+		}
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "\n")
 }
 
 func describeSync(summary bug.SyncSummary) string {

@@ -151,6 +151,7 @@ func TestSyncAutoBindsLinkedStoryAndReusesWorkspace(t *testing.T) {
 	}
 	project := saved.Projects[0]
 	if !project.Enabled || project.MeegleProjectKey != "frontend" || project.MeegleStoryID != "42" ||
+		project.DeliveryMode != config.DeliveryModeMergeAndPush ||
 		project.StoryWorkspaceRoot != filepath.Join(filepath.Dir(os.Getenv("JTAO_BRIDGE_CONFIG")), "stories", "story-42") ||
 		project.WorkspaceRoot != workspace || project.TargetBranch != "release/42" || len(project.BoundRepos) != 1 {
 		t.Fatalf("saved project = %+v", project)
@@ -416,6 +417,19 @@ func TestUnbindProjectRemovesChatFromAllBindings(t *testing.T) {
 	}
 }
 
+func TestAutomaticBindingPreservesBranchRelease(t *testing.T) {
+	b := bridgeFixture(t)
+	post(t, b, "/api/bugs/config", `{"projects":[{"id":"web","name":"Frontend","meegleProjectKey":"frontend",
+		"meegleStoryId":"42","repoRole":"frontend","deliveryMode":"branch_release","enabled":true}]}`, http.StatusOK)
+	story := (meegle.ProjectInfo{ProjectKey: "frontend"}).Story("42", "Checkout")
+	project, err := b.saveBinding(t.Context(), story, bindingOptions{automatic: true, repos: []config.BoundRepo{{
+		Name: "web", WorkspaceRoot: t.TempDir(), RepoRole: config.RepoRoleFrontend,
+	}}})
+	if err != nil || project.DeliveryMode != config.DeliveryModeBranchRelease {
+		t.Fatalf("automatic rebind = %+v, %v", project, err)
+	}
+}
+
 func TestBindProjectKeepsBindingWhenSyncFails(t *testing.T) {
 	b := bridgeFixture(t)
 	b.meegle = meegle.New("", testRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
@@ -425,7 +439,7 @@ func TestBindProjectKeepsBindingWhenSyncFails(t *testing.T) {
 		return nil, nil, errors.New("Meegle query unavailable")
 	}))
 	result, err := b.BindProject(t.Context(), BindRequest{ProjectKey: "frontend", StoryID: "42"})
-	if err != nil || result.Project.DeliveryMode != config.DeliveryModeBranchRelease || result.SyncSummary == nil ||
+	if err != nil || result.Project.DeliveryMode != config.DeliveryModeMergeAndPush || result.SyncSummary == nil ||
 		len(result.SyncSummary.Errors) != 1 || !strings.Contains(result.Message, "Meegle query unavailable") {
 		t.Fatalf("bind with failing sync = %+v, %v", result, err)
 	}

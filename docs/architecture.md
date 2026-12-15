@@ -195,6 +195,10 @@ Re-runs the 3-tier boundary classifier & triage for the card.
 Request: `{ "bugId": string, "workspaceRoot"?: string, "objectiveOverride"?: string, "deliveryMode"?: string }`
 Creates and launches a `jtao` Solo WorkItem via `jtao` CLI (`jtao work create` + `jtao solo run`), links it to the bug card, and transitions `columnStatus` to `"fixing"`.
 
+Manual binding and automatic discovery default an empty project `deliveryMode` to `merge_and_push`. Rebinding preserves explicit settings, including `branch_release` and `local_only`. A dispatch request can override the project mode for that fix.
+
+By default, bug fix work items follow the normal `merge_and_push` delivery workflow. Once all linked work items pass their completion checks, the bug board moves the card to `pending_verify` for human review. The bridge resolves the issue in Meegle only after a human confirms the resolution.
+
 ### Link existing T3 threads and jtao work items
 
 Each card can reference multiple threads and work items. A thread or work item can belong to multiple cards. The overview, detail, SSE snapshots and `bug show` always include `linkedThreads` and `linkedWorkItems` on each card, using `[]` for an empty collection.

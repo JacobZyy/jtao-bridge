@@ -321,7 +321,7 @@ func (b *Bridge) saveBinding(ctx context.Context, story meegle.StoryInfo, opts b
 	project.Name = cmp.Or(story.ProjectName, project.Name, story.Name)
 	project.MeegleProjectKey, project.MeegleSimpleName = story.ProjectKey, story.SimpleName
 	project.MeegleStoryID, project.MeegleStoryName, project.MeegleStoryURL = story.WorkItemID, story.Name, story.URL
-	project.DeliveryMode = cmp.Or(project.DeliveryMode, config.DeliveryModeBranchRelease)
+	project.DeliveryMode = cmp.Or(project.DeliveryMode, config.DeliveryModeMergeAndPush)
 	project.MeegleBugType = cmp.Or(project.MeegleBugType, "issue")
 	project.RepoRole = cmp.Or(project.RepoRole, config.RepoRoleFrontend)
 	project.Enabled = true

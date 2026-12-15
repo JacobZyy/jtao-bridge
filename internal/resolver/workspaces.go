@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"cmp"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -11,8 +12,9 @@ import (
 )
 
 type localWorkspace struct {
-	path   string
-	origin string
+	path       string
+	origin     string
+	isMainRepo bool
 }
 
 func MatchLocalWorkspaces(repos []ResolvedRepo, workspaceRoots []string, jtaoWorkspacesFile string) []config.BoundRepo {
@@ -49,12 +51,15 @@ func localWorkspaces(roots []string, workspacesFile string) []localWorkspace {
 		if err != nil || seen[path] {
 			return
 		}
-		if _, err := os.Stat(filepath.Join(path, ".git")); err != nil {
+		gitInfo, err := os.Stat(filepath.Join(path, ".git"))
+		if err != nil || (!gitInfo.IsDir() && !gitInfo.Mode().IsRegular()) {
 			return
 		}
 		seen[path] = true
 		origin, _ := exec.Command("git", "-C", path, "remote", "get-url", "origin").Output()
-		workspaces = append(workspaces, localWorkspace{path: path, origin: strings.TrimSpace(string(origin))})
+		workspaces = append(workspaces, localWorkspace{
+			path: path, origin: strings.TrimSpace(string(origin)), isMainRepo: gitInfo.IsDir(),
+		})
 	}
 	var saved struct {
 		Workspaces []string `json:"workspaces"`
@@ -106,22 +111,27 @@ func existingDirectory(path string) string {
 func matchWorkspace(repo ResolvedRepo, workspaces []localWorkspace) string {
 	gitURL := trimGitSuffix(repo.GitURL)
 	gitName := remoteRepoName(gitURL)
-	var nameMatch string
+	var mainNameMatch, worktreeURLMatch, worktreeNameMatch string
 	for _, workspace := range workspaces {
 		origin := trimGitSuffix(workspace.origin)
 		if gitURL != "" && gitURL == origin {
-			return workspace.path
-		}
-		if nameMatch != "" {
+			if workspace.isMainRepo {
+				return workspace.path
+			}
+			worktreeURLMatch = cmp.Or(worktreeURLMatch, workspace.path)
 			continue
 		}
 		dirName := filepath.Base(workspace.path)
 		if (repo.Name != "" && (strings.EqualFold(dirName, repo.Name) || strings.EqualFold(remoteRepoName(origin), repo.Name))) ||
 			(gitName != "" && strings.EqualFold(dirName, gitName)) {
-			nameMatch = workspace.path
+			if workspace.isMainRepo {
+				mainNameMatch = cmp.Or(mainNameMatch, workspace.path)
+			} else {
+				worktreeNameMatch = cmp.Or(worktreeNameMatch, workspace.path)
+			}
 		}
 	}
-	return nameMatch
+	return cmp.Or(mainNameMatch, worktreeURLMatch, worktreeNameMatch)
 }
 
 func trimGitSuffix(remote string) string {

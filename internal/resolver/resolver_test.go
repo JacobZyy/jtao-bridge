@@ -98,16 +98,8 @@ func TestMatchLocalWorkspaces(t *testing.T) {
 		t.Fatal(err)
 	}
 	worktree := filepath.Join(root, "worktree")
-	runGit(t, "-C", registered, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "--no-gpg-sign", "-qm", "Fixture")
-	runGit(t, "-C", registered, "worktree", "add", "--detach", worktree)
-	file := filepath.Join(dir, "workspaces.json")
-	data, err := json.Marshal(map[string][]string{"workspaces": {registered}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(file, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	addWorktree(t, registered, worktree)
+	file := writeWorkspaces(t, registered)
 	repos := []ResolvedRepo{
 		{Name: "web", LocalPath: explicit, GitURL: "git@example.invalid:team/web.git", Branch: "release", RepoRole: config.RepoRoleFullstack, State: "ready"},
 		{Name: "registered"},
@@ -133,6 +125,55 @@ func TestMatchLocalWorkspaces(t *testing.T) {
 	if got := MatchLocalWorkspaces(repos, []string{root}, file); !slices.Equal(got, want) {
 		t.Fatalf("matched repos\n got %+v\nwant %+v", got, want)
 	}
+}
+
+func TestMatchLocalWorkspacesPrefersMainRepo(t *testing.T) {
+	dir := t.TempDir()
+	mainRepo := filepath.Join(dir, "web")
+	stale := filepath.Join(dir, "stale", "web")
+	const origin = "git@example.invalid:team/storefront.git"
+	initGit(t, mainRepo, origin)
+	addWorktree(t, mainRepo, stale)
+
+	repos := []ResolvedRepo{
+		{GitURL: origin},
+		{Name: "storefront"},
+		{Name: "web"},
+		{GitURL: "https://example.invalid/team/web.git"},
+	}
+	for _, tc := range []struct{ file, want string }{
+		{writeWorkspaces(t, stale, mainRepo), mainRepo},
+		{writeWorkspaces(t, stale), stale},
+	} {
+		got := MatchLocalWorkspaces(repos, nil, tc.file)
+		if len(got) != len(repos) {
+			t.Fatalf("got %d matches, want %d", len(got), len(repos))
+		}
+		for i, match := range got {
+			if match.WorkspaceRoot != tc.want {
+				t.Errorf("matched %+v to %q, want %q", repos[i], match.WorkspaceRoot, tc.want)
+			}
+		}
+	}
+}
+
+func writeWorkspaces(t *testing.T, paths ...string) string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "workspaces.json")
+	data, err := json.Marshal(map[string][]string{"workspaces": paths})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
+
+func addWorktree(t *testing.T, mainRepo, path string) {
+	t.Helper()
+	runGit(t, "-C", mainRepo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "--no-gpg-sign", "-qm", "Fixture")
+	runGit(t, "-C", mainRepo, "worktree", "add", "--detach", path)
 }
 
 func initGit(t *testing.T, path, origin string) {

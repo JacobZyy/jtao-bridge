@@ -7,6 +7,7 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/JacobZyy/jtao-bridge/internal/bug"
 	"github.com/JacobZyy/jtao-bridge/internal/channel/meegle"
 	"github.com/JacobZyy/jtao-bridge/internal/config"
 	"github.com/JacobZyy/jtao-bridge/internal/server"
@@ -44,6 +45,10 @@ func newServer(bridge *server.Bridge) *sdk.Server {
 	addTool(s, &sdk.Tool{
 		Name: "bug_triage", Description: "Re-run boundary classification for a bug card, optionally adding context.",
 	}, bridge.Triage)
+	addTool(s, &sdk.Tool{
+		Name: "bug_record_triage", Description: "Save local triage findings without dispatch or external writes. Use in_scope_frontend, out_of_scope_backend, needs_human or unknown.",
+		InputSchema: mustRecordTriageInputSchema(),
+	}, bridge.RecordTriageResult)
 	addTool(s, &sdk.Tool{
 		Name: "bug_dispatch_fix", Description: "Launch a jtao Solo fix for a bug with a verified frontend root cause.",
 	}, bridge.DispatchFix)
@@ -95,4 +100,14 @@ func addTool[In, Out any](s *sdk.Server, tool *sdk.Tool, call func(context.Conte
 func Run(ctx context.Context, bridge *server.Bridge) error {
 	bridge.StartReconciler()
 	return newServer(bridge).Run(ctx, &sdk.StdioTransport{})
+}
+
+// A thread can identify a repo before its checkout or branch is known.
+func mustRecordTriageInputSchema() *jsonschema.Schema {
+	input, err := jsonschema.For[bug.RecordTriageResultRequest](nil)
+	if err != nil {
+		panic(err)
+	}
+	input.Properties["matchedRepos"].Items.Required = []string{"name"}
+	return input
 }

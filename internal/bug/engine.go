@@ -112,13 +112,17 @@ func (e *Engine) HandleInbound(ctx context.Context, event gateway.InboundEvent) 
 	if err := e.db.CreateBugCard(ctx, card); err != nil {
 		return true, fmt.Errorf("create bug card: %w", err)
 	}
+	if cfg.EffectiveTriageMode() == config.TriageModeT3Thread {
+		return true, nil
+	}
 	_, err := e.triage(ctx, card, project, report, cfg.AutoDispatchFix)
 	return true, err
 }
 
 type TriageRequest struct {
-	BugID        string `json:"bugId"`
-	ExtraContext string `json:"extraContext,omitempty"`
+	ForceHeadless bool   `json:"forceHeadless,omitempty"`
+	BugID         string `json:"bugId"`
+	ExtraContext  string `json:"extraContext,omitempty"`
 }
 
 func (e *Engine) Triage(ctx context.Context, req TriageRequest) (store.BugCard, error) {
@@ -135,6 +139,14 @@ func (e *Engine) Triage(ctx context.Context, req TriageRequest) (store.BugCard, 
 		return card, fmt.Errorf("%w: a Solo fix is running", ErrInvalidTransition)
 	}
 	cfg := e.currentConfig()
+	if cfg.EffectiveTriageMode() == config.TriageModeT3Thread && !req.ForceHeadless {
+		card.ColumnStatus = store.ColumnTriaging
+		card.BoundaryVerdict = store.BoundaryUnknown
+		if err := e.updateMutableCard(ctx, card); err != nil {
+			return card, err
+		}
+		return e.db.GetBugCard(ctx, card.ID)
+	}
 	project, _ := mappedProject(cfg.Projects, card, card.WorkspaceRoot)
 	report := boundary.Report{Title: card.Title, Description: card.Description, ExtraContext: req.ExtraContext}
 	return e.triage(ctx, card, project, report, cfg.AutoDispatchFix)
@@ -169,7 +181,7 @@ func (e *Engine) triage(ctx context.Context, card store.BugCard, project config.
 	if err := e.updateMutableCard(ctx, updated); err != nil {
 		return card, err
 	}
-	if !autoDispatch || updated.BoundaryVerdict != store.BoundaryFrontendLocal || updated.ColumnStatus != store.ColumnTriaging {
+	if !autoDispatch || e.currentConfig().EffectiveTriageMode() == config.TriageModeT3Thread || updated.BoundaryVerdict != store.BoundaryFrontendLocal || updated.ColumnStatus != store.ColumnTriaging {
 		return e.db.GetBugCard(ctx, card.ID)
 	}
 	links, err := e.db.ListBugWorkItemLinks(ctx, card.ID)

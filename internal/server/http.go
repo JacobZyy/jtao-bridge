@@ -36,6 +36,14 @@ func (b *Bridge) Handler() http.Handler {
 	mux.HandleFunc("GET /api/bugs/image", b.bugImage)
 	mux.HandleFunc("GET /api/bugs/resolve-fields", b.resolveFields)
 	mux.HandleFunc("POST /api/bugs/sync", b.syncBugs)
+	mux.HandleFunc("POST /api/bugs/triage-result", func(w http.ResponseWriter, r *http.Request) {
+		req, ok := readRequest[bug.RecordTriageResultRequest](w, r, false)
+		if !ok || !requireBugID(w, req.BugID) {
+			return
+		}
+		card, err := b.RecordTriageResult(r.Context(), req)
+		writeResult(w, card, err)
+	})
 	mux.HandleFunc("POST /api/bugs/triage", b.triageBug)
 	mux.HandleFunc("POST /api/bugs/dispatch-fix", b.dispatchFix)
 	mux.HandleFunc("POST /api/bugs/threads/link", linkHandler(b.linkThread))
@@ -155,6 +163,7 @@ func (b *Bridge) updateConfig(w http.ResponseWriter, r *http.Request) {
 		AllowedChatIDs            *[]string                  `json:"allowedChatIds"`
 		ChannelMode               *config.ChannelMode        `json:"channelMode"`
 		BotEnabled                *bool                      `json:"botEnabled"`
+		TriageMode                *config.TriageMode         `json:"triageMode"`
 		AutoDispatchFix           *bool                      `json:"autoDispatchFix"`
 		MeeglePollIntervalMinutes *int                       `json:"meeglePollIntervalMinutes"`
 		OnlyAssignedToMe          *bool                      `json:"onlyAssignedToMe"`
@@ -179,6 +188,9 @@ func (b *Bridge) updateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if patch.BotEnabled != nil {
 		cfg.BotEnabled = *patch.BotEnabled
+	}
+	if patch.TriageMode != nil {
+		cfg.TriageMode = *patch.TriageMode
 	}
 	if patch.AutoDispatchFix != nil {
 		cfg.AutoDispatchFix = *patch.AutoDispatchFix

@@ -677,3 +677,51 @@ func TestSDKChannelUsesStoredCredentials(t *testing.T) {
 		t.Fatal("bridge config persisted the app secret")
 	}
 }
+
+func TestThreadTriageHTTP(t *testing.T) {
+	t.Setenv("JTAO_BRIDGE_TRIAGE_MODE", "")
+	b := bridgeFixture(t)
+	post(t, b, "/api/bugs/config", `{"triageMode":"bad"}`, 400)
+	cfg := responseAs[config.Config](t, post(t, b, "/api/bugs/config", `{"triageMode":"t3_thread","autoDispatchFix":true}`, 200))
+	if cfg.TriageMode != "t3_thread" {
+		t.Fatal(cfg.TriageMode)
+	}
+	for _, route := range []string{"/api/bugs/config", "/api/bugs/overview"} {
+		got := responseAs[map[string]any](t, request(t, b, "GET", route, "", 200))
+		if got["triageMode"] != "t3_thread" {
+			t.Fatalf("%s: %v", route, got)
+		}
+	}
+	addCard(t, b, store.BugCard{ID: "one", WorkspaceRoot: cfg.Projects[0].WorkspaceRoot, ColumnStatus: store.ColumnNeedsHuman, BoundaryVerdict: store.BoundaryNeedsHuman})
+	calls := 0
+	work := &testWorkItems{started: make(chan string, 1)}
+	b.engine = bug.New(b.ctx, b.db, b.currentConfig, testClassifier(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
+		calls++
+		return boundary.Result{Verdict: store.BoundaryFrontendLocal, EvidenceRefs: []string{"file:src/Button.tsx:12"}}
+	}), work)
+	update := func(route, body string) store.BugCardWithLinks {
+		t.Helper()
+		before := b.changes()
+		card := responseAs[store.BugCardWithLinks](t, post(t, b, "/api/bugs/"+route, body, 200))
+		select {
+		case <-before:
+		default:
+			t.Fatal("missing SSE signal")
+		}
+		return card
+	}
+	got := update("triage", `{"bugId":"one"}`)
+	if calls != 0 || got.ColumnStatus != "triaging" || got.BoundaryVerdict != "unknown" {
+		t.Fatalf("%+v calls=%d", got, calls)
+	}
+	got = update("triage", `{"bugId":"one","forceHeadless":true}`)
+	if calls != 1 || work.create.ID != "" || got.BoundaryVerdict != "frontend_local" || len(got.LinkedWorkItems) != 0 {
+		t.Fatalf("%+v calls=%d", got, calls)
+	}
+	post(t, b, "/api/bugs/triage-result", `{"bugId":"one","boundaryVerdict":"bad"}`, 400)
+	post(t, b, "/api/bugs/triage-result", `{"bugId":"missing","boundaryVerdict":"needs_human"}`, 404)
+	got = update("triage-result", `{"bugId":"one","boundaryVerdict":"in_scope_frontend","triageSummary":"layout"}`)
+	if got.ColumnStatus != "needs_human" || got.TriageSummary != "layout" || calls != 1 {
+		t.Fatalf("%+v", got)
+	}
+}

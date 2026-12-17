@@ -261,3 +261,24 @@ func assertLoaded(t *testing.T, want Config) {
 		t.Fatalf("Load() = %#v, want %#v", got, want)
 	}
 }
+
+func TestEffectiveTriageMode(t *testing.T) {
+	cfg := Default()
+	for _, tc := range []struct {
+		saved TriageMode
+		env   string
+		want  TriageMode
+	}{
+		{"", "", "codex_headless"}, {"t3_thread", "", "t3_thread"}, {"t3_thread", "codex_headless", "codex_headless"}, {"codex_headless", "t3_thread", "t3_thread"}, {"t3_thread", "invalid", "t3_thread"},
+	} {
+		t.Setenv("JTAO_BRIDGE_TRIAGE_MODE", tc.env)
+		cfg.TriageMode = tc.saved
+		if got := cfg.EffectiveTriageMode(); got != tc.want {
+			t.Errorf("%+v got %s", tc, got)
+		}
+	}
+	cfg.TriageMode = "invalid"
+	if cfg.Validate() == nil {
+		t.Fatal("accepted invalid mode")
+	}
+}

@@ -579,3 +579,46 @@ func TestSyncAutoDispatchesFrontendFixWhenEnabled(t *testing.T) {
 		t.Fatalf("repeat sync = %+v, %v, created = %d", summary, err, len(created))
 	}
 }
+
+func TestT3ThreadSyncAndHeadlessFallback(t *testing.T) {
+	ctx := t.Context()
+	calls := 0
+	e, cfg := engineFixture(t, true, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
+		calls++
+		return frontendFinding()
+	}), nil)
+	t.Setenv("JTAO_BRIDGE_TRIAGE_MODE", "t3_thread")
+	cfg.Projects[0].MeegleStoryID = "23"
+	e.currentConfig = func() config.Config { return cfg }
+	key := cfg.Projects[0].MeegleProjectKey
+	src := &snapshotSource{me: meegle.UserInfo{UserKey: "me"}}
+	src.items = map[string][]meegle.Bug{key: {
+		{ID: "1", Title: "Mine", StatusKey: "OPEN", LinkedStoryID: "23", CurrentStatusOperators: []meegle.UserInfo{src.me}},
+		{ID: "2", Title: "Other", StatusKey: "OPEN", LinkedStoryID: "23", CurrentStatusOperators: []meegle.UserInfo{{UserKey: "other"}}},
+	}}
+	sync := func() {
+		if s, err := e.SyncMeegle(ctx, SyncRequest{}, src); err != nil || len(s.Errors) != 0 {
+			t.Fatalf("%+v %v", s, err)
+		}
+	}
+	sync()
+	sync()
+	for _, id := range []string{"1", "2"} {
+		c, err := e.db.GetBugCardByMeegleWorkItem(ctx, key, id)
+		if err != nil || c.AssistOnly != (id == "2") || c.ColumnStatus != store.ColumnTriaging || c.BoundaryVerdict != store.BoundaryUnknown || calls != 0 {
+			t.Fatalf("%+v %v calls=%d", c, err, calls)
+		}
+		if c.AssistOnly {
+			if _, err := e.Triage(ctx, TriageRequest{BugID: c.ID, ForceHeadless: true}); !errors.Is(err, ErrInvalidTransition) {
+				t.Fatalf("assist triage: %v", err)
+			}
+		}
+	}
+	cfg.AutoDispatchFix = false
+	t.Setenv("JTAO_BRIDGE_TRIAGE_MODE", "codex_headless")
+	sync()
+	sync()
+	if calls != 1 {
+		t.Fatalf("expected one personal classification, got %d", calls)
+	}
+}

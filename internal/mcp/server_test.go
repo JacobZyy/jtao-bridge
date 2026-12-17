@@ -189,3 +189,11 @@ func TestBugLinkWorkItem(t *testing.T) {
 		t.Fatalf("bug_get links = %+v", got.Card.LinkedWorkItems)
 	}
 }
+
+func TestBugRecordTriage(t *testing.T) {
+	session, card := bugToolSession(t)
+	got := callBugTool[store.BugCardWithLinks](t, session, "bug_record_triage", map[string]any{"bugId": card.ID, "boundaryVerdict": "out_of_scope_backend", "triageSummary": "API", "matchedRepos": []map[string]string{{"name": "service"}}})
+	if got.ColumnStatus != store.ColumnOutOfScope || got.TriageSummary != "API" || len(got.MatchedRepos) != 1 || got.MatchedRepos[0].Name != "service" {
+		t.Fatalf("%+v", got)
+	}
+}

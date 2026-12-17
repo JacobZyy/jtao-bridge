@@ -1,8 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 
 	"github.com/spf13/cobra"
 
@@ -46,7 +49,7 @@ func newBugCommand() *cobra.Command {
 		}),
 	}
 	triage.Flags().StringVar(&extraContext, "extra-context", "", "Additional context for boundary classification")
-	group.AddCommand(sync, triage, newResolveCommand(), newShowCommand(), newLinkWorkItemCommand(), &cobra.Command{
+	group.AddCommand(sync, triage, newRecordTriageCommand(), newResolveCommand(), newShowCommand(), newLinkWorkItemCommand(), &cobra.Command{
 		Use: "list", Short: "List local bug cards", Args: cobra.NoArgs,
 		RunE: withBridge(func(cmd *cobra.Command, _ []string, bridge *server.Bridge) error {
 			cards, err := bridge.ListBugs(cmd.Context())
@@ -148,4 +151,53 @@ func resolve(cmd *cobra.Command, bridge *server.Bridge, req bug.ResolveRequest, 
 		return errors.Join(resolveErr, err)
 	}
 	return errors.Join(resolveErr, printJSON(cmd, result))
+}
+
+func newRecordTriageCommand() *cobra.Command {
+	var req bug.RecordTriageResultRequest
+	var verdict, column, path string
+	var repos []string
+	cmd := &cobra.Command{Use: "record-triage BUG_ID", Short: "Save local investigation findings", Args: cobra.ExactArgs(1),
+		RunE: withBridge(func(cmd *cobra.Command, args []string, b *server.Bridge) error {
+			req.BoundaryVerdict = store.BoundaryVerdict(verdict)
+			req.ColumnStatus = store.ColumnStatus(column)
+			for _, name := range repos {
+				req.MatchedRepos = append(req.MatchedRepos, store.BugMatchedRepo{Name: name})
+			}
+			if path != "" {
+				var data []byte
+				var err error
+				if path == "-" {
+					data, err = io.ReadAll(cmd.InOrStdin())
+				} else {
+					data, err = os.ReadFile(path)
+				}
+				if err != nil {
+					return err
+				}
+				if err = json.Unmarshal(data, &req); err != nil {
+					return err
+				}
+				if req.BugID != "" && req.BugID != args[0] {
+					return errors.New("JSON bugId differs from BUG_ID")
+				}
+			}
+			req.BugID = args[0]
+			card, err := b.RecordTriageResult(cmd.Context(), req)
+			if err != nil {
+				return err
+			}
+			return printJSON(cmd, card)
+		})}
+	f := cmd.Flags()
+	f.StringVar(&verdict, "verdict", "", "Boundary verdict")
+	f.StringVar(&req.TriageSummary, "summary", "", "Investigation summary")
+	f.StringVar(&req.BoundaryReason, "reason", "", "Boundary reason")
+	f.StringArrayVar(&req.DecisionQuestions, "question", nil, "Decision question (repeatable)")
+	f.StringArrayVar(&req.EvidenceRefs, "evidence", nil, "Evidence reference (repeatable)")
+	f.StringArrayVar(&repos, "repo", nil, "Repository name (repeatable)")
+	f.StringVar(&req.HandoffDraft, "handoff", "", "Handoff draft")
+	f.StringVar(&column, "column", "", "Explicit board column")
+	f.StringVar(&path, "json", "", "JSON file or - for stdin, supplied fields override flags")
+	return cmd
 }

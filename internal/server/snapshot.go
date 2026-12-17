@@ -117,6 +117,7 @@ type BugCounts struct {
 }
 
 type BugOverviewSnapshot struct {
+	TriageMode             config.TriageMode                    `json:"triageMode"`
 	GeneratedAt            time.Time                            `json:"generatedAt"`
 	Health                 Health                               `json:"health"`
 	Counts                 BugCounts                            `json:"counts"`
@@ -174,7 +175,7 @@ func (b *Bridge) Overview(ctx context.Context) (BugOverviewSnapshot, error) {
 		}
 	}
 	return BugOverviewSnapshot{
-		GeneratedAt: time.Now().UTC(), Health: b.healthSnapshot(ctx), Counts: counts, Projects: b.ListProjects(), Cards: cards,
+		TriageMode: b.currentConfig().EffectiveTriageMode(), GeneratedAt: time.Now().UTC(), Health: b.healthSnapshot(ctx), Counts: counts, Projects: b.ListProjects(), Cards: cards,
 		ResolveFieldsByProject: byProject,
 	}, nil
 }
@@ -210,6 +211,15 @@ func (b *Bridge) Triage(ctx context.Context, req bug.TriageRequest) (store.BugCa
 	return b.CardWithLinks(ctx, card)
 }
 
+func (b *Bridge) RecordTriageResult(ctx context.Context, req bug.RecordTriageResultRequest) (store.BugCardWithLinks, error) {
+	card, err := b.engine.RecordTriageResult(ctx, req)
+	if err != nil {
+		return store.BugCardWithLinks{}, err
+	}
+	b.notify()
+	return b.CardWithLinks(ctx, card)
+}
+
 func (b *Bridge) DispatchFix(ctx context.Context, req bug.DispatchRequest) (store.BugCardWithLinks, error) {
 	defer b.notify()
 	card, err := b.engine.DispatchFix(ctx, req)
@@ -230,6 +240,7 @@ func (b *Bridge) CardWithLinks(ctx context.Context, card store.BugCard) (store.B
 
 func wireConfig(cfg config.Config) config.Config {
 	minutes, onlyMine, muted := cfg.PollIntervalMinutes(), cfg.SyncOnlyAssignedToMe(), cfg.IsGroupChatMuted()
+	cfg.TriageMode = cfg.EffectiveTriageMode()
 	cfg.MeeglePollIntervalMinutes = &minutes
 	cfg.OnlyAssignedToMe = &onlyMine
 	cfg.GroupChatMuted = &muted

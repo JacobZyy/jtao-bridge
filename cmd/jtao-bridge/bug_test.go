@@ -150,3 +150,45 @@ func TestBugLinkWorkItem(t *testing.T) {
 		t.Fatalf("bug show --text = %q, %v", out, err)
 	}
 }
+
+func TestBugRecordTriage(t *testing.T) {
+	onboardingFixture(t)
+	db, err := store.Open(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.CreateBugCard(t.Context(), store.BugCard{ID: "one", SourceType: store.SourceManual}); err != nil {
+		t.Fatal(err)
+	}
+	run := func(stdin string, args ...string) store.BugCardWithLinks {
+		t.Helper()
+		var out bytes.Buffer
+		cmd := newRootCommand(nil)
+		cmd.SetIn(strings.NewReader(stdin))
+		cmd.SetOut(&out)
+		cmd.SetArgs(append([]string{"bug", "record-triage", "one"}, args...))
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		var card store.BugCardWithLinks
+		if err := json.Unmarshal(out.Bytes(), &card); err != nil {
+			t.Fatal(err)
+		}
+		return card
+	}
+	got := run("", "--verdict", "needs_human", "--summary", "s", "--reason", "r", "--question", "a", "--question", "b", "--repo", "ui", "--repo", "api", "--evidence", "file:a", "--evidence", "file:b", "--handoff", "draft", "--column", "out_of_scope")
+	if got.TriageSummary != "s" || got.BoundaryReason != "r" || got.ColumnStatus != "out_of_scope" || got.HandoffDraft != "draft" || !slices.Equal(got.DecisionQuestions, []string{"a", "b"}) || !slices.Equal(got.EvidenceRefs, []string{"file:a", "file:b"}) || len(got.MatchedRepos) != 2 || got.MatchedRepos[1].Name != "api" {
+		t.Fatalf("%+v", got)
+	}
+	path := filepath.Join(t.TempDir(), "result.json")
+	if err := os.WriteFile(path, []byte(`{"boundaryVerdict":"in_scope_frontend","matchedRepos":[{"name":"ui","branch":"dev"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got = run("", "--json", path); got.ColumnStatus != "needs_human" || len(got.MatchedRepos) != 1 || got.MatchedRepos[0].Branch != "dev" {
+		t.Fatalf("%+v", got)
+	}
+	if got = run(`{"bugId":"one","boundaryVerdict":"out_of_scope_backend"}`, "--json", "-"); got.ColumnStatus != "out_of_scope" {
+		t.Fatalf("%+v", got)
+	}
+}

@@ -10,6 +10,24 @@ import (
 	"time"
 )
 
+type TriageMode string
+
+const (
+	TriageModeT3Thread      TriageMode = "t3_thread"
+	TriageModeCodexHeadless TriageMode = "codex_headless"
+)
+
+func (cfg Config) EffectiveTriageMode() TriageMode {
+	switch mode := TriageMode(strings.TrimSpace(os.Getenv("JTAO_BRIDGE_TRIAGE_MODE"))); mode {
+	case TriageModeT3Thread, TriageModeCodexHeadless:
+		return mode
+	}
+	if cfg.TriageMode == TriageModeT3Thread {
+		return cfg.TriageMode
+	}
+	return TriageModeCodexHeadless
+}
+
 type ChannelMode string
 
 const (
@@ -38,6 +56,7 @@ type Config struct {
 	AllowedChatIDs            []string           `json:"allowedChatIds"`
 	ChannelMode               ChannelMode        `json:"channelMode"`
 	BotEnabled                bool               `json:"botEnabled"`
+	TriageMode                TriageMode         `json:"triageMode,omitempty"`
 	AutoDispatchFix           bool               `json:"autoDispatchFix"`
 	MeeglePollIntervalMinutes *int               `json:"meeglePollIntervalMinutes,omitempty"`
 	OnlyAssignedToMe          *bool              `json:"onlyAssignedToMe,omitempty"`
@@ -214,6 +233,11 @@ func saveFile(path, kind string, data []byte, replace bool) error {
 func (cfg Config) Validate() error {
 	if minutes := cfg.MeeglePollIntervalMinutes; minutes != nil && (*minutes < 0 || *minutes > 1440) {
 		return errors.New("meeglePollIntervalMinutes must be between 0 and 1440")
+	}
+	switch cfg.TriageMode {
+	case "", TriageModeCodexHeadless, TriageModeT3Thread:
+	default:
+		return fmt.Errorf("invalid triageMode %q", cfg.TriageMode)
 	}
 	switch cfg.ChannelMode {
 	case ChannelModeLarkCLI, ChannelModeSDKWS:

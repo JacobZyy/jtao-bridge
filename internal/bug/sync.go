@@ -424,7 +424,13 @@ func (e *Engine) importMeegleBug(ctx context.Context, project config.BugProjectC
 			return false, updated || changed, errors.Join(bindErr, err)
 		}
 	}
+	cfg := e.currentConfig()
+	if cfg.EffectiveTriageMode() == config.TriageModeT3Thread {
+		// Upsert already queued new and promoted cards. Preserve completed thread findings on refresh.
+		changed, err := e.db.UpdateBugStory(ctx, card)
+		return created, updated || changed, errors.Join(bindErr, err)
+	}
 	report := boundary.Report{Title: card.Title, Description: card.Description}
-	_, err = e.triage(ctx, card, project, report, e.currentConfig().AutoDispatchFix)
+	_, err = e.triage(ctx, card, project, report, cfg.AutoDispatchFix)
 	return created, updated || (!created && err == nil), errors.Join(bindErr, err)
 }

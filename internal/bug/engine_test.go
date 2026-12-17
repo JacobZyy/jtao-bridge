@@ -529,3 +529,51 @@ func waitForSolo(t *testing.T, engine *Engine, id string) {
 		}
 	}
 }
+
+func TestRecordTriageResult(t *testing.T) {
+	ctx := t.Context()
+	e, _ := engineFixture(t, true, nil, nil)
+	e.Meegle = meegle.New("", commandFunc(func(context.Context, string, ...string) ([]byte, []byte, error) {
+		t.Fatal("unexpected Meegle call")
+		return nil, nil, nil
+	}))
+	for _, tc := range []struct {
+		id                   string
+		verdict              store.BoundaryVerdict
+		from, explicit, want store.ColumnStatus
+	}{
+		{"frontend", "in_scope_frontend", "triaging", "", "needs_human"},
+		{"backend", "out_of_scope_backend", "triaging", "", "out_of_scope"},
+		{"human", "needs_human", "triaging", "", "needs_human"},
+		{"assist", "out_of_scope_backend", "triaging", "fixing", "triaging"},
+		{"resolved", "needs_human", "resolved", "", "resolved"},
+		{"reopen", "needs_human", "resolved", "triaging", "triaging"},
+		{"local", "frontend_local", "triaging", "fixing", "fixing"},
+	} {
+		c := store.BugCard{ID: tc.id, SourceType: store.SourceMeegle, MeegleProjectKey: "web", MeegleWorkItemID: tc.id, ColumnStatus: tc.from, AssistOnly: tc.id == "assist", Title: "original"}
+		if err := e.db.CreateBugCard(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		req := RecordTriageResultRequest{BugID: c.ID, BoundaryVerdict: tc.verdict, ColumnStatus: tc.explicit, TriageSummary: "summary", BoundaryReason: "reason", HandoffDraft: "draft", EvidenceRefs: []string{"file:x"}, DecisionQuestions: []string{"why?"}, MatchedRepos: []store.BugMatchedRepo{{Name: "web", Branch: "dev"}}}
+		got, err := e.RecordTriageResult(ctx, req)
+		if err != nil || got.ColumnStatus != tc.want {
+			t.Fatalf("%s: %+v %v", tc.id, got, err)
+		}
+		got, err = e.db.GetBugCard(ctx, c.ID)
+		verdict := tc.verdict
+		if verdict == "in_scope_frontend" {
+			verdict = store.BoundaryFrontendLocal
+		}
+		if err != nil || got.AssistOnly != c.AssistOnly || got.Title != c.Title || got.ColumnStatus != tc.want || got.BoundaryVerdict != verdict || got.TriageSummary != "summary" || got.BoundaryReason != "reason" || got.HandoffDraft != "draft" || !slices.Equal(got.EvidenceRefs, req.EvidenceRefs) || !slices.Equal(got.DecisionQuestions, req.DecisionQuestions) || !slices.Equal(got.MatchedRepos, req.MatchedRepos) {
+			t.Fatalf("stored %+v %v", got, err)
+		}
+	}
+	for _, req := range []RecordTriageResultRequest{{BugID: "absent", BoundaryVerdict: "needs_human"}, {BugID: "frontend", BoundaryVerdict: "bad"}, {BugID: "frontend", BoundaryVerdict: "needs_human", ColumnStatus: "bad"}} {
+		if _, err := e.RecordTriageResult(ctx, req); err == nil {
+			t.Fatalf("accepted %+v", req)
+		}
+	}
+	if got, err := e.db.GetBugCard(ctx, "frontend"); err != nil || got.TriageSummary != "summary" || got.BoundaryVerdict != store.BoundaryFrontendLocal {
+		t.Fatalf("invalid write changed card %+v %v", got, err)
+	}
+}

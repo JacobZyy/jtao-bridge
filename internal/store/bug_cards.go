@@ -434,3 +434,15 @@ func scanBugCard(row scanner) (BugCard, error) {
 	card.UpdatedAt = card.UpdatedAt.UTC()
 	return card, err
 }
+
+// RecordBugTriage guards the workflow against concurrent syncs in other processes.
+// An explicit column can reopen a resolved personal card, but cannot claim an assist card.
+func (s *Store) RecordBugTriage(ctx context.Context, card BugCard, explicit bool) (BugCard, error) {
+	card.normalizeArrays()
+	return scanBugCard(s.db.QueryRowContext(ctx, `UPDATE bug_cards SET
+ boundary_verdict=?, triage_summary=?, boundary_reason=?, evidence_refs=?, decision_questions=?, matched_repos=?, handoff_draft=?,
+ column_status=CASE WHEN assist_only OR (column_status='resolved' AND NOT ?) THEN column_status ELSE ? END,
+ updated_at=? WHERE id=? AND external_sync_status<>'syncing' RETURNING `+cardColumns,
+		card.BoundaryVerdict, card.TriageSummary, card.BoundaryReason, jsonStrings(card.EvidenceRefs), jsonStrings(card.DecisionQuestions),
+		jsonArray[BugMatchedRepo](card.MatchedRepos), card.HandoffDraft, explicit, card.ColumnStatus, time.Now().UTC(), card.ID))
+}

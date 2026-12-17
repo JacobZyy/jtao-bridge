@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS bug_cards (
     external_sync_status TEXT NOT NULL CHECK (external_sync_status IN ('not_synced', 'syncing', 'synced', 'sync_failed')),
     external_sync_error TEXT NOT NULL,
     workspace_root TEXT NOT NULL,
+    assist_only INTEGER NOT NULL DEFAULT 0,
+    operator_names TEXT NOT NULL DEFAULT '[]',
     matched_repos TEXT NOT NULL DEFAULT '[]',
     created_at TIMESTAMP NOT NULL,
     updated_at TIMESTAMP NOT NULL

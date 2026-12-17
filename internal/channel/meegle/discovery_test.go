@@ -383,3 +383,20 @@ func queryFixture(projectKey, mql, data string) readFixture {
 	params, _ := json.Marshal(map[string]string{"project_key": projectKey, "mql": mql})
 	return readFixture{"workitem", "query", string(params), data}
 }
+
+func TestOperatorQueryResolvesStoryIDBeforeReadingBugs(t *testing.T) {
+	const query = bugSelect + ", `current_status_operator`, `story` FROM `project`.`issue` WHERE `story` = 'Cart' AND `archiving_date` IS NULL"
+	client := readFixtureClient(t,
+		readFixture{"workitem", "get", `{"project_key":"project","work_item_id":"42","fields":["group_type"]}`, `{"work_item_attribute":{"work_item_name":"Cart","work_item_id":42}}`},
+		queryFixture("project", query, `{"list":[{"moql_field_list":[
+ {"key":"work_item_id","value":{"long_value":9}},
+ {"key":"name","value":{"string_value":"Cart bug"}},
+ {"key":"story","value":{"key_label_value":{"key":"42","label":"Cart"}}},
+ {"key":"current_status_operator","value":{"user_value_list":[
+ {"user_key":"a","name_cn":"Alex"},{"user_key":"b","name_en":"Bob"}]}}
+ ]}]}`))
+	rows, err := client.ListBugsWithOptions(t.Context(), ListBugsOptions{ProjectKey: "project", StoryFieldKey: "story", StoryID: "42", IncludeLinkedStory: true, IncludeOperators: true})
+	if err != nil || len(rows) != 1 || rows[0].LinkedStoryID != "42" || !slices.Equal(rows[0].CurrentStatusOperators, []UserInfo{{UserKey: "a", Name: "Alex"}, {UserKey: "b", Name: "Bob"}}) {
+		t.Fatalf("rows %+v, %v", rows, err)
+	}
+}

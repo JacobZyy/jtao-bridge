@@ -145,6 +145,8 @@ func initialize(ctx context.Context, db *sql.DB) error {
 		{"bug_cards", "meegle_story_id", "TEXT NOT NULL DEFAULT ''"},
 		{"bug_cards", "meegle_story_name", "TEXT NOT NULL DEFAULT ''"},
 		{"bug_cards", "project_id", "TEXT NOT NULL DEFAULT ''"},
+		{"bug_cards", "assist_only", "INTEGER NOT NULL DEFAULT 0"},
+		{"bug_cards", "operator_names", "TEXT NOT NULL DEFAULT '[]'"},
 		{"bug_cards", "matched_repos", "TEXT NOT NULL DEFAULT '[]'"},
 		{"bug_projects", "archived", "INTEGER NOT NULL DEFAULT 0"},
 	} {

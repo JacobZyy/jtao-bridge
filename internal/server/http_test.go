@@ -173,13 +173,16 @@ func TestSyncImportsAndRefreshesMeegleBugs(t *testing.T) {
 		"repoRole":"frontend","deliveryMode":"local_only","meegleBugType":"issue","enabled":true}]}`, http.StatusOK)
 	firstPage := make([]map[string]any, 50)
 	for i := range firstPage {
-		firstPage[i] = map[string]any{"work_item_id": 9007199254740993 + int64(i), "name": "Button layout", "description": "Layout moves"}
+		firstPage[i] = map[string]any{"current_status_operator": []string{"me"}, "story_field": "42", "work_item_id": 9007199254740993 + int64(i), "name": "Button layout", "description": "Layout moves"}
 	}
-	lastPage := []map[string]any{{"work_item_id": 9007199254741043, "name": "Page layout"}}
+	lastPage := []map[string]any{{"current_status_operator": []string{"me"}, "story_field": "42", "work_item_id": 9007199254741043, "name": "Page layout"}}
 	var queryCount int
 	b.meegle = meegle.New("", testRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
 		if args[0] == "auth" {
 			return []byte(`{"authenticated":true}`), nil, nil
+		}
+		if args[0] == "user" {
+			return []byte(`{"data":{"user_key":"me"}}`), nil, nil
 		}
 		if args[0] != "workitem" || args[1] != "query" {
 			return nil, nil, fmt.Errorf("unexpected Meegle command %v", args)

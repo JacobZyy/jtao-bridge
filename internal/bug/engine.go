@@ -261,7 +261,7 @@ func (e *Engine) MoveBug(ctx context.Context, req MoveRequest) (store.BugCard, e
 // syncInProgress runs under the card lock after local fixing has been committed.
 // A space may require extra form fields, so a refused transition is advisory.
 func (e *Engine) syncInProgress(ctx context.Context, card store.BugCard) {
-	if e.Meegle == nil || card.MeegleProjectKey == "" || card.MeegleWorkItemID == "" {
+	if card.AssistOnly || e.Meegle == nil || card.MeegleProjectKey == "" || card.MeegleWorkItemID == "" {
 		return
 	}
 	project, _ := mappedProject(e.currentConfig().Projects, card, card.WorkspaceRoot)
@@ -312,6 +312,9 @@ func (e *Engine) updateMutableCard(ctx context.Context, card store.BugCard) erro
 }
 
 func mutableCard(card store.BugCard) error {
+	if card.AssistOnly {
+		return fmt.Errorf("%w: assistance card %q is read-only", ErrInvalidTransition, card.ID)
+	}
 	if card.ColumnStatus == store.ColumnResolved || card.ExternalSyncStatus == store.SyncInProgress {
 		return fmt.Errorf("%w: card %q is resolved or syncing resolution", ErrInvalidTransition, card.ID)
 	}

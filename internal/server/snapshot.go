@@ -106,6 +106,7 @@ func (b *Bridge) refreshMeegleAuth(ctx context.Context) {
 }
 
 type BugCounts struct {
+	AssistOnly    int `json:"assistOnly"`
 	Total         int `json:"total"`
 	Triaging      int `json:"triaging"`
 	Fixing        int `json:"fixing"`
@@ -125,7 +126,11 @@ type BugOverviewSnapshot struct {
 }
 
 func (b *Bridge) ListBugs(ctx context.Context) ([]store.BugCardWithLinks, error) {
-	return b.db.ListBugBoard(ctx)
+	cards, err := b.db.ListBugBoard(ctx)
+	projects := b.currentConfig().Projects
+	return slices.DeleteFunc(cards, func(card store.BugCardWithLinks) bool {
+		return card.AssistOnly && (card.ColumnStatus == store.ColumnResolved || !bug.InAssistScope(projects, card.BugCard))
+	}), err
 }
 
 func (b *Bridge) ListProjects() []config.BugProjectConfig {
@@ -149,6 +154,10 @@ func (b *Bridge) Overview(ctx context.Context) (BugOverviewSnapshot, error) {
 	}
 	counts := BugCounts{Total: len(cards)}
 	for _, card := range cards {
+		if card.AssistOnly {
+			counts.AssistOnly++
+			continue
+		}
 		switch card.ColumnStatus {
 		case store.ColumnTriaging:
 			counts.Triaging++

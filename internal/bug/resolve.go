@@ -65,7 +65,7 @@ func (r *Resolver) ResolutionTarget(ctx context.Context, req ResolveRequest) (ga
 
 func resolutionTarget(card store.BugCard, req ResolveRequest) (gateway.ResolutionTarget, error) {
 	// Only resolution can reclaim a failed sync. Other card edits stay locked.
-	retry := card.ColumnStatus == store.ColumnResolved && card.ExternalSyncStatus == store.SyncFailed
+	retry := !card.AssistOnly && card.ColumnStatus == store.ColumnResolved && card.ExternalSyncStatus == store.SyncFailed
 	if err := mutableCard(card); err != nil && !retry {
 		return gateway.ResolutionTarget{}, err
 	}

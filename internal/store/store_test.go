@@ -185,6 +185,7 @@ func TestBugCardCRUD(t *testing.T) {
 		Title:                 "'Save' button doesn't align",
 		Description:           "The button wraps on narrow screens",
 		Reporter:              "ou_reporter",
+		CurrentOperatorNames:  []string{"Alex"},
 		ColumnStatus:          ColumnFixing,
 		BoundaryVerdict:       BoundaryFrontendLocal,
 		BoundaryReason:        "Button styles are local",

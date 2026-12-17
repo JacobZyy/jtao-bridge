@@ -14,15 +14,16 @@ import (
 )
 
 type Bug struct {
-	ID              string
-	Title           string
-	Description     string
-	Reporter        string
-	URL             string
-	StatusKey       string
-	StatusName      string
-	LinkedStoryID   string
-	LinkedStoryName string
+	CurrentStatusOperators []UserInfo
+	ID                     string
+	Title                  string
+	Description            string
+	Reporter               string
+	URL                    string
+	StatusKey              string
+	StatusName             string
+	LinkedStoryID          string
+	LinkedStoryName        string
 }
 
 func IsTerminalStatus(statusKey, statusName string) bool {
@@ -68,9 +69,11 @@ type ListBugsOptions struct {
 	SimpleName         string
 	WorkItemType       string
 	StoryFieldKey      string
+	StoryID            string
 	StoryName          string
 	OnlyAssignedToMe   bool
 	IncludeLinkedStory bool
+	IncludeOperators   bool
 }
 
 func (c *Client) ListBugs(ctx context.Context, projectKey, workItemType string) ([]Bug, error) {
@@ -83,6 +86,17 @@ func (c *Client) ListBugsWithOptions(ctx context.Context, opts ListBugsOptions) 
 	}
 	if !validMQLIdentifier(opts.ProjectKey) || !validMQLIdentifier(opts.WorkItemType) {
 		return nil, errors.New("Meegle project key and bug type must be MQL identifiers")
+	}
+	// Related-item predicates use exact names. Never broaden an ID-only binding.
+	if opts.StoryID != "" && opts.StoryName == "" {
+		story, err := c.GetStory(ctx, opts.ProjectKey, opts.StoryID)
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(story.Name) == "" {
+			return nil, errors.New("bound story has no name")
+		}
+		opts.StoryName = story.Name
 	}
 	storyField := opts.StoryFieldKey
 	if storyField == "" && opts.StoryName != "" {
@@ -106,6 +120,9 @@ func (c *Client) ListBugsWithOptions(ctx context.Context, opts ListBugsOptions) 
 	}
 	query := func(includeStory bool) (json.RawMessage, error) {
 		fields := "`work_item_id`, `name`, `description`, `owner`, `work_item_status`"
+		if opts.IncludeOperators {
+			fields += ", `current_status_operator`"
+		}
 		if includeStory {
 			fields += ", `" + storyField + "`"
 		}
@@ -153,6 +170,15 @@ func (c *Client) ListBugsWithOptions(ctx context.Context, opts ListBugsOptions) 
 			return nil, err
 		}
 		bugs = append(bugs, items...)
+	}
+	if count > 0 && opts.IncludeOperators {
+		ids := map[string]bool{}
+		for _, item := range bugs {
+			if ids[item.ID] {
+				return nil, fmt.Errorf("duplicate Meegle bug %s across query pages", item.ID)
+			}
+			ids[item.ID] = true
+		}
 	}
 	if len(bugs) < count {
 		return nil, fmt.Errorf("Meegle returned %d of %d expected bugs", len(bugs), count)
@@ -232,7 +258,7 @@ func mqlString(value string) string {
 }
 
 func decodeBugs(data json.RawMessage, storyField string) ([]Bug, error) {
-	rows, err := decodeQueryRows(data, "work_item_status", storyField)
+	rows, err := decodeQueryRows(data, "work_item_status", "current_status_operator", storyField)
 	if err != nil {
 		return nil, err
 	}
@@ -241,12 +267,41 @@ func decodeBugs(data json.RawMessage, storyField string) ([]Bug, error) {
 		statusKey, statusName := bugStatus(row["work_item_status"])
 		storyID, storyName := linkedStory(row[storyField])
 		bugs = append(bugs, Bug{
-			ID: row.text("work_item_id"), Title: row.text("name"), Description: row.text("description"),
+			CurrentStatusOperators: operatorUsers(row["current_status_operator"]),
+			ID:                     row.text("work_item_id"),
+			Title:                  row.text("name"), Description: row.text("description"),
 			Reporter: row.text("owner"), URL: row.text("url"),
 			StatusKey: statusKey, StatusName: statusName, LinkedStoryID: storyID, LinkedStoryName: storyName,
 		})
 	}
 	return bugs, nil
+}
+
+func operatorUsers(value any) []UserInfo {
+	switch v := value.(type) {
+	case nil:
+		return nil
+	case []any:
+		var result []UserInfo
+		for _, entry := range v {
+			result = append(result, operatorUsers(entry)...)
+		}
+		return result
+	case map[string]any:
+		for _, key := range []string{"user_value_list", "user_values", "users", "user_list", "user_value", "key_label_value_list", "key_label_value", "struct_value"} {
+			if nested, ok := v[key]; ok {
+				return operatorUsers(nested)
+			}
+		}
+		user := userInfo(v)
+		user.Name = cmp.Or(user.Name, firstText(v, "label", "display_name"))
+		if user != (UserInfo{}) {
+			return []UserInfo{user}
+		}
+		return nil
+	default:
+		return users(value)
+	}
 }
 
 func bugStatus(value any) (string, string) {

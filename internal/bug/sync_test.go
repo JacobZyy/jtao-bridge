@@ -103,8 +103,7 @@ func TestSyncReassignedAndReturnedBug(t *testing.T) {
 		return onlyCard(t, engine)
 	}
 	first := sync(1)
-	if first.ColumnStatus != store.ColumnOutOfScope || first.BoundaryVerdict != store.BoundaryOutOfScopeBackend ||
-		first.ExternalSyncStatus != store.SyncSynced || first.BoundaryReason != "已转派给 Alex、Taylor" || triages != 0 {
+	if !first.AssistOnly || first.ColumnStatus == store.ColumnOutOfScope || first.BoundaryVerdict != store.BoundaryUnknown || !slices.Equal(first.CurrentOperatorNames, []string{"Alex", "Taylor"}) || triages != 0 {
 		t.Fatalf("reassigned card = %+v, triages = %d", first, triages)
 	}
 	if got := sync(0); !reflect.DeepEqual(first, got) {
@@ -116,13 +115,13 @@ func TestSyncReassignedAndReturnedBug(t *testing.T) {
 	if got := sync(0); !reflect.DeepEqual(first, got) || triages != 0 {
 		t.Fatalf("unfiltered query reopened card = %+v", got)
 	}
-	cfg.OnlyAssignedToMe = nil
+	source.items[ref.ProjectKey][0].CurrentStatusOperators = []meegle.UserInfo{{UserKey: "a", Name: "Alex"}, me}
 	got := sync(1)
-	if got.ID != first.ID || got.ColumnStatus != store.ColumnTriaging || got.BoundaryVerdict != store.BoundaryFrontendLocal ||
+	if got.AssistOnly || got.ID != first.ID || got.ColumnStatus != store.ColumnTriaging || got.BoundaryVerdict != store.BoundaryFrontendLocal ||
 		got.BoundaryReason != frontendFinding().Reason || got.ExternalSyncStatus != store.SyncNotSynced || triages != 1 {
 		t.Fatalf("returned card = %+v, triages = %d", got, triages)
 	}
-	if repeated := sync(0); !reflect.DeepEqual(got, repeated) || triages != 1 || source.userReads != 2 ||
+	if repeated := sync(0); !reflect.DeepEqual(got, repeated) || triages != 1 || source.userReads != 4 ||
 		!slices.Equal(source.reads, []meegle.WorkItemRef{ref, ref}) {
 		t.Fatalf("repeat sync = %+v, triages = %d, user reads = %d, snapshots = %+v", repeated, triages, source.userReads, source.reads)
 	}
@@ -153,7 +152,7 @@ func TestSyncMissingSnapshots(t *testing.T) {
 		},
 	}
 	summary, err := engine.SyncMeegle(ctx, SyncRequest{ProjectID: project.ID}, source)
-	if err != nil || summary.Updated != 3 || len(summary.Errors) != 1 || !strings.Contains(summary.Errors[0].Error, "failed: snapshot unavailable") ||
+	if err != nil || summary.Updated != 2 || len(summary.Errors) != 1 || !strings.Contains(summary.Errors[0].Error, "failed: snapshot unavailable") ||
 		source.userReads != 1 || len(source.reads) != 6 {
 		t.Fatalf("sync = %+v, %v, user reads = %d, snapshots = %+v", summary, err, source.userReads, source.reads)
 	}
@@ -166,10 +165,11 @@ func TestSyncMissingSnapshots(t *testing.T) {
 		switch card.ID {
 		case "closed":
 			want = store.ColumnResolved
-		case "role":
-			want, reason = store.ColumnOutOfScope, "已转派给 Sam"
 		case "unnamed":
-			want, reason = store.ColumnOutOfScope, "已在云端转派"
+			want = store.ColumnTriaging
+			if !card.AssistOnly {
+				t.Errorf("expected assistance: %+v", card)
+			}
 		}
 		if card.ColumnStatus != want || card.BoundaryReason != reason {
 			t.Errorf("unexpected reconciliation = %+v", card)
@@ -205,7 +205,7 @@ func TestSyncIdentityFailureStillResolvesTerminalCards(t *testing.T) {
 	}
 }
 
-func TestSyncDiscoversSpacesOnlyWithoutEnabledProjects(t *testing.T) {
+func TestSyncNeverDiscoversUnconfiguredSpaces(t *testing.T) {
 	engine, cfg := engineFixture(t, false, nil, nil)
 	engine.currentConfig = func() config.Config { return cfg }
 	cfg.Projects = nil
@@ -220,19 +220,14 @@ func TestSyncDiscoversSpacesOnlyWithoutEnabledProjects(t *testing.T) {
 		t.Fatalf("missing project = %v", err)
 	}
 	summary, err := engine.SyncMeegle(t.Context(), SyncRequest{}, source)
-	want := []meegle.ListBugsOptions{
-		{ProjectKey: "a", SimpleName: "alpha", WorkItemType: "issue", OnlyAssignedToMe: true, IncludeLinkedStory: true},
-		{ProjectKey: "b", WorkItemType: "issue", OnlyAssignedToMe: true, IncludeLinkedStory: true},
-	}
-	if err != nil || summary.Created != 2 || summary.Projects != 2 || len(summary.Errors) != 0 ||
-		!slices.Equal(source.searches, []string{""}) || !slices.Equal(source.queries, want) {
+	if err != nil || summary.Projects != 0 || summary.Created != 0 || len(source.searches) != 0 || len(source.queries) != 0 {
 		t.Fatalf("sync = %+v, %v, searches = %q, queries = %+v", summary, err, source.searches, source.queries)
 	}
 	cfg.Projects = []config.BugProjectConfig{{ID: "disabled", MeegleProjectKey: "c"}}
 	cfg.OnlyAssignedToMe = new(bool)
 	source.queries = nil
 	summary, err = engine.SyncMeegle(t.Context(), SyncRequest{}, source)
-	if err != nil || summary.Unchanged != 2 || len(source.searches) != 2 || len(source.queries) != 2 || source.queries[0].OnlyAssignedToMe {
+	if err != nil || summary.Projects != 0 || len(source.searches) != 0 || len(source.queries) != 0 {
 		t.Fatalf("disabled mappings = %+v, %v, queries = %+v", summary, err, source.queries)
 	}
 	cfg.Projects = append(cfg.Projects, config.BugProjectConfig{
@@ -240,8 +235,8 @@ func TestSyncDiscoversSpacesOnlyWithoutEnabledProjects(t *testing.T) {
 	})
 	source.queries = nil
 	summary, err = engine.SyncMeegle(t.Context(), SyncRequest{}, source)
-	if err != nil || summary.Projects != 1 || len(source.searches) != 2 || len(source.queries) != 1 ||
-		source.queries[0].StoryName != "Checkout" || source.queries[0].StoryFieldKey != "story" || source.queries[0].OnlyAssignedToMe {
+	if err != nil || summary.Projects != 1 || len(source.searches) != 0 || len(source.queries) != 1 ||
+		source.queries[0].StoryName != "Checkout" || source.queries[0].StoryFieldKey != "story" || !source.queries[0].OnlyAssignedToMe {
 		t.Fatalf("configured sync = %+v, %v, queries = %+v", summary, err, source.queries)
 	}
 }
@@ -408,7 +403,7 @@ func TestSyncReconcilesMissingCardsByProjectAndWorkItem(t *testing.T) {
 		}
 	}
 	open := meegle.WorkItemRef{ProjectKey: key, WorkItemID: "2"}
-	unmapped := meegle.WorkItemRef{ProjectKey: "elsewhere", WorkItemID: "1"}
+
 	var reads []meegle.WorkItemRef
 	source := &statusSource{status: func(_ context.Context, item meegle.WorkItemRef) (string, string, error) {
 		reads = append(reads, item)
@@ -427,12 +422,12 @@ func TestSyncReconcilesMissingCardsByProjectAndWorkItem(t *testing.T) {
 	}
 	reads = nil
 	summary, err = engine.SyncMeegle(t.Context(), SyncRequest{}, source)
-	if err != nil || len(summary.Errors) != 0 || summary.Projects != 2 || summary.Updated != 1 ||
-		!slices.Equal(reads, []meegle.WorkItemRef{open, unmapped}) {
+	if err != nil || len(summary.Errors) != 0 || summary.Projects != 2 || summary.Updated != 0 ||
+		!slices.Equal(reads, []meegle.WorkItemRef{open}) {
 		t.Fatalf("full sync = %+v, %v, reads = %+v", summary, err, reads)
 	}
 	got, err := engine.db.GetBugCard(t.Context(), "unmapped")
-	if err != nil || got.ColumnStatus != store.ColumnResolved || got.ExternalSyncStatus != store.SyncSynced {
+	if err != nil || got.ColumnStatus != store.ColumnNeedsHuman || got.ExternalSyncStatus != store.SyncNotSynced {
 		t.Fatalf("unmapped card = %+v, %v", got, err)
 	}
 }

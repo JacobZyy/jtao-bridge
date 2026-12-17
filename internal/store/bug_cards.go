@@ -58,6 +58,8 @@ type BugMatchedRepo struct {
 
 // BugCard holds the card data independently of its work item and thread links.
 type BugCard struct {
+	AssistOnly            bool               `json:"assistOnly"`
+	CurrentOperatorNames  []string           `json:"currentOperatorNames"`
 	ID                    string             `json:"id"`
 	SourceType            SourceType         `json:"sourceType"`
 	SourceChatID          string             `json:"sourceChatId"`
@@ -89,7 +91,10 @@ type BugCard struct {
 	UpdatedAt             time.Time          `json:"updatedAt"`
 }
 
-func (card *BugCard) normalizeMatchedRepos() {
+func (card *BugCard) normalizeArrays() {
+	if card.CurrentOperatorNames == nil {
+		card.CurrentOperatorNames = []string{}
+	}
 	if card.MatchedRepos == nil {
 		card.MatchedRepos = []BugMatchedRepo{}
 	}
@@ -98,7 +103,7 @@ func (card *BugCard) normalizeMatchedRepos() {
 type bugCardJSON BugCard
 
 func (card BugCard) MarshalJSON() ([]byte, error) {
-	card.normalizeMatchedRepos()
+	card.normalizeArrays()
 	return json.Marshal(bugCardJSON(card))
 }
 
@@ -107,13 +112,13 @@ const cardFields = `source_type, source_chat_id, source_message_id,
     meegle_work_item_id, meegle_url, title, description, reporter,
     column_status, boundary_verdict, boundary_reason, triage_summary,
     evidence_refs, handoff_draft, decision_questions, verify_guide,
-    resolution_reason_draft, resolution_reason_final, external_sync_status, external_sync_error, workspace_root, matched_repos`
-const cardPlaceholders = `?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?`
+    resolution_reason_draft, resolution_reason_final, external_sync_status, external_sync_error, workspace_root, matched_repos, assist_only, operator_names`
+const cardPlaceholders = `?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?`
 const cardColumns = `id, ` + cardFields + `, created_at, updated_at`
 const insertCard = `INSERT INTO bug_cards (` + cardFields + `, created_at, updated_at, id)
         VALUES (` + cardPlaceholders + `, ?, ?, ?)`
 const updateCard = `UPDATE bug_cards SET (` + cardFields + `, updated_at) = (` + cardPlaceholders + `, ?) WHERE id = ?`
-const mutableCardCondition = ` AND column_status <> ? AND external_sync_status <> ?`
+const mutableCardCondition = ` AND assist_only = 0 AND column_status <> ? AND external_sync_status <> ?`
 
 func (s *Store) CreateBugCard(ctx context.Context, card BugCard) error {
 	if card.ColumnStatus == "" {
@@ -173,7 +178,7 @@ type BugCardWithLinks struct {
 
 // Override the embedded card's marshaler so linked records stay in the response.
 func (card BugCardWithLinks) MarshalJSON() ([]byte, error) {
-	card.normalizeMatchedRepos()
+	card.normalizeArrays()
 	return json.Marshal(struct {
 		bugCardJSON
 		LinkedWorkItems []BugWorkItemLink `json:"linkedWorkItems"`
@@ -220,7 +225,7 @@ func (s *Store) ListBugBoard(ctx context.Context) ([]BugCardWithLinks, error) {
 }
 
 func NewBugCardWithLinks(card BugCard, links []BugWorkItemLink, threads []BugThreadLink) BugCardWithLinks {
-	card.normalizeMatchedRepos()
+	card.normalizeArrays()
 	if card.EvidenceRefs == nil {
 		card.EvidenceRefs = []string{}
 	}
@@ -275,7 +280,27 @@ func (s *Store) UpsertMeegleBugCard(ctx context.Context, card BugCard) (created,
 	if err != nil {
 		return false, false, err
 	}
-	return false, count != 0 || storyChanged, tx.Commit()
+	// Ownership and workflow change together. A promotion must be eligible
+	// for normal triage even if this card had already been classified before.
+	card.normalizeArrays()
+	assignment, err := tx.ExecContext(ctx, `UPDATE bug_cards SET
+        assist_only=?1, operator_names=?2, updated_at=?3,
+        column_status=CASE WHEN assist_only<>?1 THEN 'triaging' ELSE column_status END,
+        boundary_verdict=CASE WHEN assist_only<>?1 THEN 'unknown' ELSE boundary_verdict END,
+        boundary_reason=CASE WHEN assist_only<>?1 THEN '' ELSE boundary_reason END,
+        external_sync_status=CASE WHEN assist_only<>?1 THEN 'not_synced' ELSE external_sync_status END,
+        external_sync_error=CASE WHEN assist_only<>?1 THEN '' ELSE external_sync_error END,
+        resolution_reason_final=CASE WHEN assist_only<>?1 THEN '' ELSE resolution_reason_final END
+        WHERE meegle_project_key=?4 AND meegle_work_item_id=?5 AND external_sync_status<>'syncing'
+        AND (assist_only<>?1 OR operator_names<>?2)`, card.AssistOnly, jsonStrings(card.CurrentOperatorNames), updatedAt, card.MeegleProjectKey, card.MeegleWorkItemID)
+	if err != nil {
+		return false, false, err
+	}
+	assigned, err := assignment.RowsAffected()
+	if err != nil {
+		return false, false, err
+	}
+	return false, count != 0 || storyChanged || assigned != 0, tx.Commit()
 }
 
 // UpdateBugStory also applies to linked IM reports and status-only snapshots.
@@ -327,7 +352,7 @@ func (s *Store) SetBugFixSyncError(ctx context.Context, id, detail string) error
 // StartBugResolution claims a card before an approved write can reach Meegle or Feishu.
 func (s *Store) StartBugResolution(ctx context.Context, id string) error {
 	return s.execExisting(ctx, `UPDATE bug_cards SET external_sync_status = ?, external_sync_error = '', updated_at = ?
-        WHERE id = ? AND external_sync_status <> ? AND (column_status <> ? OR external_sync_status = ?)`,
+        WHERE id = ? AND assist_only = 0 AND external_sync_status <> ? AND (column_status <> ? OR external_sync_status = ?)`,
 		SyncInProgress, time.Now().UTC(), id, SyncInProgress, ColumnResolved, SyncFailed)
 }
 
@@ -383,7 +408,7 @@ func (s *Store) DeleteBugCard(ctx context.Context, id string) error {
 }
 
 func cardArgs(card BugCard) []any {
-	card.normalizeMatchedRepos()
+	card.normalizeArrays()
 	return []any{
 		card.SourceType, card.SourceChatID, card.SourceMessageID,
 		card.MeegleProjectKey, card.MeegleStoryID, card.MeegleStoryName, card.ProjectID,
@@ -391,7 +416,7 @@ func cardArgs(card BugCard) []any {
 		card.ColumnStatus, card.BoundaryVerdict, card.BoundaryReason, card.TriageSummary,
 		jsonStrings(card.EvidenceRefs), card.HandoffDraft, jsonStrings(card.DecisionQuestions), card.VerifyGuide,
 		card.ResolutionReasonDraft, card.ResolutionReasonFinal, card.ExternalSyncStatus, card.ExternalSyncError, card.WorkspaceRoot,
-		jsonArray[BugMatchedRepo](card.MatchedRepos),
+		jsonArray[BugMatchedRepo](card.MatchedRepos), card.AssistOnly, jsonStrings(card.CurrentOperatorNames),
 	}
 }
 
@@ -403,8 +428,8 @@ func scanBugCard(row scanner) (BugCard, error) {
 		&card.ColumnStatus, &card.BoundaryVerdict, &card.BoundaryReason, &card.TriageSummary,
 		(*jsonStrings)(&card.EvidenceRefs), &card.HandoffDraft, (*jsonStrings)(&card.DecisionQuestions), &card.VerifyGuide,
 		&card.ResolutionReasonDraft, &card.ResolutionReasonFinal, &card.ExternalSyncStatus, &card.ExternalSyncError, &card.WorkspaceRoot,
-		(*jsonArray[BugMatchedRepo])(&card.MatchedRepos), &card.CreatedAt, &card.UpdatedAt)
-	card.normalizeMatchedRepos()
+		(*jsonArray[BugMatchedRepo])(&card.MatchedRepos), &card.AssistOnly, (*jsonStrings)(&card.CurrentOperatorNames), &card.CreatedAt, &card.UpdatedAt)
+	card.normalizeArrays()
 	card.CreatedAt = card.CreatedAt.UTC()
 	card.UpdatedAt = card.UpdatedAt.UTC()
 	return card, err

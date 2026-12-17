@@ -82,6 +82,7 @@ Each card exposes `meegleStoryId`, `meegleStoryName` and the local mapping's `pr
   "health": { "...": "..." },
   "counts": {
     "total": 0,
+    "assistOnly": 0,
     "triaging": 0,
     "fixing": 0,
     "needsHuman": 0,
@@ -122,6 +123,8 @@ Each card exposes `meegleStoryId`, `meegleStoryName` and the local mapping's `pr
       "title": "Button alignment broken",
       "description": "...",
       "reporter": "ou_xxx",
+      "assistOnly": false,
+      "currentOperatorNames": [],
       "columnStatus": "triaging",
       "boundaryVerdict": "frontend_local",
       "boundaryReason": "...",
@@ -171,6 +174,15 @@ Valid enums:
 - `boundaryVerdict`: `"frontend_local" | "out_of_scope_backend" | "needs_human" | "unknown"`
 - `externalSyncStatus`: `"not_synced" | "syncing" | "synced" | "sync_failed"`
 
+### Read-only assistance cards (可协助)
+
+The overview, sync snapshot, SSE snapshot and detail card share these fields.
+
+- `assistOnly: boolean` defaults to false for existing databases. Render true cards in a separate 可协助 section **before** grouping the remaining cards by `columnStatus`. Ignore the stored workflow column for these cards. `counts.assistOnly` counts this section, `counts.total` includes it, and all six personal counts exclude it.
+- `currentOperatorNames: string[]` contains available display names from `current_status_operator` in upstream order. Render an empty array as unknown. Never infer ownership from names, reporter or role members.
+- Keep the detail view, `refresh=1`, cached images and upstream link available. Hide drag, triage, dispatch, resolution and thread/work-item link changes. The server rejects these writes with HTTP 400 even with automatic fixing enabled.
+- Replace the board on each snapshot and key cards by `id`. If any current operator matches the signed-in Meegle user by key or email, the same card enters personal triage once. A terminal assistance card disappears from the board and stays read-only in storage. A reopened issue reuses its ID.
+
 ### `GET /api/bugs/events`
 
 Server-Sent Events (`text/event-stream`) emitting:
@@ -179,13 +191,13 @@ Server-Sent Events (`text/event-stream`) emitting:
 
 ### `POST /api/bugs/sync`
 Request: `{ "projectId"?: string }`
-Syncs one specified enabled project or all active projects and returns the summary and snapshot. Polling and full sync skip archived mappings, including follow-up status checks. An explicit `projectId` can sync an enabled archived mapping without restoring it. With no project ID and no enabled or archived mappings, the bridge discovers accessible Meegle spaces and queries each one.
+Syncs one specified enabled project or all active projects and returns the summary and snapshot. Polling and full sync skip archived mappings, including follow-up status checks. An explicit `projectId` retains the personal-only archived sync. Assistance uses enabled, unarchived mappings only. Story bindings query the exact story name and check its ID when configured. Only explicit space mappings without a story cover a whole project. Empty or disabled configurations trigger no discovery.
 
 Only `serve` starts a poller. The HTTP bridge, CLI, MCP and owner commands serialize imports for the same board using an empty SQLite lock file adjacent to the database (`<database>.sync.lock`). While polling is enabled, the service checks the lock file's modification time every 100 ms for resets from other processes. It also checks the shared sync audit when refreshing snapshots and before running a scheduled import.
 
-When Meegle marks an issue as resolved, closed or terminated, sync moves its existing local card to `resolved` and preserves any final resolution reason. Sync skips terminal issues without a local card and leaves ongoing resolutions alone. When the query omits an open card, for example after reassignment to QA, the bridge checks its status by work item ID. A full sync also checks open cards in spaces outside the current mappings.
+When Meegle marks an issue as resolved, closed or terminated, sync moves its existing local card to `resolved` and preserves any final resolution reason. Sync skips terminal issues without a local card and leaves ongoing resolutions alone. When the query omits an open card, for example after reassignment to QA, the bridge checks its status by work item ID. A failed query or incomplete page suppresses omission checks in that space until the next successful sync. The bridge skips spaces outside the current mappings.
 
-When the query returns a previously resolved bug in an open state, sync clears its final resolution and triages it again. For open issues without a workspace, the bridge can resolve a linked story with `repoResolverCommand` and match repositories under `workspaceRoots` or the local jtao registry. It saves the workspace and target branch without authorizing any Feishu chats. New cards and unclassified cards in `triaging` receive read-only boundary checks; when `autoDispatchFix` is enabled, cards verified as `frontend_local` with concrete evidence in a mapped workspace automatically dispatch a `jtao` Solo fix.
+For personal cards, when the query returns a previously resolved bug in an open state, sync clears its final resolution and triages it again. For open issues without a workspace, the bridge can resolve a linked story with `repoResolverCommand` and match repositories under `workspaceRoots` or the local jtao registry. It saves the workspace and target branch without authorizing any Feishu chats. New cards and unclassified cards in `triaging` receive read-only boundary checks; when `autoDispatchFix` is enabled, cards verified as `frontend_local` with concrete evidence in a mapped workspace automatically dispatch a `jtao` Solo fix.
 
 ### `POST /api/bugs/triage`
 Request: `{ "bugId": string, "extraContext"?: string }`
@@ -258,7 +270,7 @@ Reads or updates `~/.jtao-bridge/config.json`, including `ownerOpenId`, `allowed
 | Optional field | Default | Behavior |
 | --- | --- | --- |
 | `meeglePollIntervalMinutes` | `20` | `serve` waits this many minutes before the first sync and after each manual or scheduled sync. Accepts 0–1440. Set to 0 to disable automatic polling while keeping manual sync available. |
-| `onlyAssignedToMe` | `true` | Includes issues where the current Meegle user is one of the current assignees. |
+| `onlyAssignedToMe` | `true` | Retained for configuration compatibility. Either value keeps other people’s issues read-only and includes multi-operator issues assigned to the signed-in user in the personal workflow. |
 | `groupChatMuted` | `true` | Ignores group reports and records the results of owner commands locally without replying in the group. |
 
 ### `POST /api/bugs/projects/archive`

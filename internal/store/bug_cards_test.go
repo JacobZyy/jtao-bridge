@@ -24,6 +24,8 @@ func TestMigrateBugAttribution(t *testing.T) {
 		ALTER TABLE bug_cards DROP COLUMN meegle_story_id;
 		ALTER TABLE bug_cards DROP COLUMN meegle_story_name;
 		ALTER TABLE bug_cards DROP COLUMN project_id;
+ALTER TABLE bug_cards DROP COLUMN assist_only;
+ALTER TABLE bug_cards DROP COLUMN operator_names;
 		ALTER TABLE bug_projects DROP COLUMN archived;`)
 	requireNoError(t, err)
 	requireNoError(t, s.Close())
@@ -37,6 +39,8 @@ func TestMigrateBugAttribution(t *testing.T) {
 	assertEqual(t, card.MeegleStoryID, "")
 	assertEqual(t, card.MeegleStoryName, "")
 	assertEqual(t, card.ProjectID, "")
+	assertEqual(t, card.AssistOnly, false)
+	assertEqual(t, len(card.CurrentOperatorNames), 0)
 	incoming := BugCard{
 		ID: "import", SourceType: SourceMeegle, Title: "Remote",
 		MeegleProjectKey: "web", MeegleWorkItemID: "12", ColumnStatus: ColumnTriaging,

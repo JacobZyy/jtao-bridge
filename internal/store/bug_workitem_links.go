@@ -43,7 +43,7 @@ func (s *Store) StartBugFix(ctx context.Context, link BugWorkItemLink) error {
 	}
 	defer tx.Rollback()
 	result, err := tx.ExecContext(ctx, `UPDATE bug_cards SET column_status = ?, updated_at = ?
-		WHERE id = ? AND boundary_verdict = ? AND column_status <> ? AND external_sync_status <> ?`,
+		WHERE id = ? AND boundary_verdict = ?`+mutableCardCondition,
 		ColumnFixing, time.Now().UTC(), link.BugID, BoundaryFrontendLocal, ColumnResolved, SyncInProgress)
 	if err != nil {
 		return err

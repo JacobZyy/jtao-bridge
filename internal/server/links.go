@@ -104,6 +104,9 @@ func (b *Bridge) changeBugLinks(ctx context.Context, bugID string, change func()
 	if err != nil {
 		return store.BugCardWithLinks{}, fmt.Errorf("get bug %q: %w", bugID, err)
 	}
+	if card.AssistOnly {
+		return store.BugCardWithLinks{}, fmt.Errorf("%w: assistance card is read-only", errInvalidLink)
+	}
 	if err := change(); err != nil {
 		return store.BugCardWithLinks{}, err
 	}

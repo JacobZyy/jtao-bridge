@@ -44,6 +44,8 @@ func bindMeegleWithBugQuery(t *testing.T, onBugQuery func()) *meegle.Client {
 		params := args[len(args)-1]
 		var response string
 		switch strings.Join(args[:2], " ") {
+		case "user me":
+			response = `{"data":{"user_key":"me"}}`
 		case "url decode":
 			if !slices.Equal(args[2:], []string{"--url", checkoutStoryURL, "--format", "json"}) {
 				return nil, nil, fmt.Errorf("decode args %q", args)
@@ -73,7 +75,7 @@ func bindMeegleWithBugQuery(t *testing.T, onBugQuery func()) *meegle.Client {
 				if onBugQuery != nil {
 					onBugQuery()
 				}
-				response = `{"data":{"list":[{"count":1,"group_infos":[{"rows":[{"work_item_id":99,"name":"Broken checkout"}]}]}]}}`
+				response = `{"data":{"list":[{"count":1,"group_infos":[{"rows":[{"work_item_id":99,"name":"Broken checkout","current_status_operator":["me"],"_field_linked_story":42}]}]}]}}`
 			default:
 				return nil, nil, fmt.Errorf("unexpected Meegle query %s", req.MQL)
 			}
@@ -121,19 +123,21 @@ func TestSyncAutoBindsLinkedStoryAndReusesWorkspace(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(workspace, ".git"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	post(t, b, "/api/bugs/config", fmt.Sprintf(`{"projects":[],"workspaceRoots":[%q]}`, root), http.StatusOK)
+	post(t, b, "/api/bugs/config", fmt.Sprintf(`{"projects":[{"id":"space","name":"Product","enabled":true,"meegleProjectKey":"frontend","meegleSimpleName":"product","repoRole":"frontend","deliveryMode":"local_only"}],"workspaceRoots":[%q]}`, root), http.StatusOK)
 	input := repoResolverFixture(t, b, resolver.ResolvedRepo{Name: "web", Branch: "release/42", RepoRole: config.RepoRoleFrontend})
 	var calls []string
 	b.meegle = meegle.New("", testRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
 		cmd := strings.Join(args[:2], " ")
 		calls = append(calls, cmd)
 		switch cmd {
+		case "user me":
+			return []byte(`{"data":{"user_key":"me"}}`), nil, nil
 		case "project search":
 			return []byte(`{"data":{"projects":[{"project_key":"frontend","simple_name":"product","name":"Product"}]}}`), nil, nil
 		case "workitem query":
 			return []byte(`{"data":{"list":[
-				{"work_item_id":11,"name":"Broken page","_field_linked_story":42},
-				{"work_item_id":12,"name":"Broken button","_field_linked_story":42}
+				{"work_item_id":11,"name":"Broken page","_field_linked_story":42,"current_status_operator":["me"]},
+				{"work_item_id":12,"name":"Broken button","_field_linked_story":42,"current_status_operator":["me"]}
 			]}}`), nil, nil
 		case "workitem get":
 			return []byte(checkoutStoryJSON), nil, nil
@@ -142,7 +146,7 @@ func TestSyncAutoBindsLinkedStoryAndReusesWorkspace(t *testing.T) {
 	}))
 	summary, err := b.syncMeegle(t.Context(), bug.SyncRequest{})
 	if err != nil || len(summary.Errors) != 0 || summary.Projects != 1 || summary.Created != 2 ||
-		!slices.Equal(calls, []string{"project search", "workitem query", "workitem get"}) {
+		!slices.Equal(calls, []string{"workitem query", "user me", "workitem get"}) {
 		t.Fatalf("sync = %+v, %v, calls = %v", summary, err, calls)
 	}
 	data, err := os.ReadFile(input)
@@ -155,10 +159,10 @@ func TestSyncAutoBindsLinkedStoryAndReusesWorkspace(t *testing.T) {
 		t.Fatalf("resolver request = %+v, %v", request, err)
 	}
 	saved, err := config.Load()
-	if err != nil || len(saved.Projects) != 1 || len(saved.EffectiveAllowedChatIDs()) != 0 {
+	if err != nil || len(saved.Projects) != 2 || len(saved.EffectiveAllowedChatIDs()) != 0 {
 		t.Fatalf("saved config = %+v, %v", saved, err)
 	}
-	project := saved.Projects[0]
+	project := saved.Projects[1]
 	if !project.Enabled || project.MeegleProjectKey != "frontend" || project.MeegleStoryID != "42" ||
 		project.DeliveryMode != config.DeliveryModeMergeAndPush ||
 		project.StoryWorkspaceRoot != filepath.Join(filepath.Dir(os.Getenv("JTAO_BRIDGE_CONFIG")), "stories", "story-42") ||
@@ -221,7 +225,7 @@ func TestSharedChatBindingsAndBugContext(t *testing.T) {
 func TestArchiveProjectHTTPAndEvents(t *testing.T) {
 	b := bridgeFixture(t)
 	const route = "/api/bugs/projects/archive"
-	const projects = `{"projects":[{"id":"cart","name":"Cart","meegleProjectKey":"web","meegleStoryId":"10",
+	const projects = `{"projects":[{"id":"cart","name":"Cart","meegleProjectKey":"web","meegleStoryId":"10","meegleStoryName":"Cart","meegleStoryFieldKey":"story",
 		"feishuChatIds":["team"],"repoRole":"frontend","deliveryMode":"local_only","enabled":true%v}]}`
 	initial := post(t, b, "/api/bugs/config", fmt.Sprintf(projects, ""), http.StatusOK)
 	if strings.Contains(initial.Body.String(), `"archived"`) {

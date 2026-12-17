@@ -13,7 +13,9 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/JacobZyy/jtao-bridge/internal/channel/meegle"
 	"github.com/JacobZyy/jtao-bridge/internal/store"
@@ -208,7 +210,7 @@ func TestBugDetailIncludesLinksAndNormalizedWorkItem(t *testing.T) {
 	}))
 	w := request(t, b, "GET", "/api/bugs/detail?bugId=bug", "", http.StatusOK)
 	result := responseAs[BugDetailResponse](t, w)
-	if !result.OK || result.Card.ID != "bug" || result.Card.Description != "Local copy" || result.DetailError != "" ||
+	if !result.OK || result.Card.ID != "bug" || result.Card.Description != "Live copy" || result.DetailError != "" ||
 		len(result.Card.LinkedWorkItems) != 1 || result.Card.LinkedWorkItems[0].WorkItemID != link.WorkItemID {
 		t.Fatalf("detail = %s", w.Body)
 	}
@@ -440,7 +442,7 @@ func TestBugImageRejectsBadDownloads(t *testing.T) {
 				t.Fatalf("unsafe error response: %v %s", w.Header(), w.Body)
 			}
 			dir := filepath.Join(filepath.Dir(os.Getenv("JTAO_BRIDGE_DB")), "bug-images", "bug")
-			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			if entries, err := os.ReadDir(dir); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("rejected download left cache entries %v, %v", entries, err)
 			}
 		})
@@ -465,5 +467,116 @@ func TestBugImageMIME(t *testing.T) {
 		if got := bugImageMIME([]byte(header)); got != want {
 			t.Errorf("MIME for %q = %q, want %q", header, got, want)
 		}
+	}
+}
+
+func TestBugDetailCacheRefreshAndNotify(t *testing.T) {
+	b := bridgeFixture(t)
+	addCard(t, b, store.BugCard{ID: "bug", MeegleProjectKey: "frontend", MeegleWorkItemID: "42", ColumnStatus: store.ColumnFixing, TriageSummary: "keep"})
+	var calls atomic.Int32
+	description := "first"
+	b.meegle = meegle.New("", testRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		calls.Add(1)
+		if args[1] != "get" {
+			return []byte(`{"data":{"list":[]}}`), nil, nil
+		}
+		return []byte(`{"data":{"work_item_attribute":{"work_item_status":{"key":"OPEN"},"description":"` + description + `"},"role_members":{"reporter":{"name":"Tester","key":"qa"}},"work_item_fields":[{"key":"_field_linked_story","value":{"id":123,"name":"Cart"}}]}}`), nil, nil
+	}))
+	read := func(query string, notify bool) BugDetailResponse {
+		before := b.changes()
+		result := responseAs[BugDetailResponse](t, request(t, b, "GET", "/api/bugs/detail?bugId=bug"+query, "", http.StatusOK))
+		if _, err := time.Parse(time.RFC3339, result.FetchedAt); err != nil {
+			t.Fatalf("detail %+v: %v", result, err)
+		}
+		select {
+		case <-before:
+			if !notify {
+				t.Fatal("unexpected notification")
+			}
+		default:
+			if notify {
+				t.Fatal("missing notification")
+			}
+		}
+		return result
+	}
+	first := read("", true)
+	description = "second"
+	hit := read("", false)
+	if first.Cached || !hit.Cached || first.FetchedAt != hit.FetchedAt || hit.Detail.CleanDescription != "first" || calls.Load() != 3 {
+		t.Fatalf("cache hit %+v calls %d", hit, calls.Load())
+	}
+	fresh := read("&refresh=1", true)
+	card := fresh.Card
+	if fresh.Cached || card.Description != "second" || card.Reporter != "Tester" || card.MeegleStoryID != "123" || card.MeegleStoryName != "Cart" || card.ColumnStatus != store.ColumnFixing || card.TriageSummary != "keep" {
+		t.Fatalf("refresh %+v", fresh)
+	}
+	read("&refresh=1", false)
+	if hit := read("", false); !hit.Cached || hit.Detail.CleanDescription != "second" {
+		t.Fatalf("stale %+v", hit)
+	}
+}
+
+func TestUnsupportedImageUsesDetailCache(t *testing.T) {
+	b := bridgeFixture(t)
+	card := store.BugCard{ID: "bug", MeegleProjectKey: "frontend", MeegleWorkItemID: "42", Description: "![](https://img.test/old) ![](https://img.test/fallback)"}
+	addCard(t, b, card)
+	const src = "https://img.test/new?token=secret"
+	if err := b.saveDetail(t.Context(), card, meegle.WorkItemDetail{ProjectKey: "frontend", WorkItemID: "42", ImageURLs: []string{src}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.bugImageURL(t.Context(), card, 1); got != "https://img.test/fallback" {
+		t.Fatal(got)
+	}
+	calls := 0
+	stubImageDownload(t, b, func(url, _ string) error {
+		calls++
+		if url != src {
+			t.Fatal("did not use cached detail")
+		}
+		return errors.New("resource type 25 is not configured " + url)
+	})
+	for range 2 {
+		w := request(t, b, "GET", "/api/bugs/image?bugId=bug&index=0", "", http.StatusUnprocessableEntity)
+		assertWireJSON(t, w.Body.Bytes(), `{"error":"Meegle CLI does not support downloading this attachment type","code":"unsupported_resource_type"}`)
+	}
+	if calls != 1 {
+		t.Fatalf("downloads %d", calls)
+	}
+	dir := filepath.Join(filepath.Dir(os.Getenv("JTAO_BRIDGE_DB")), "bug-images", "bug")
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected image directory %v", err)
+	}
+}
+
+func TestOverlappingDetailRefreshPreservesOmittedFields(t *testing.T) {
+	b := bridgeFixture(t)
+	ctx := t.Context()
+	stale := store.BugCard{ID: "bug", MeegleProjectKey: "frontend", MeegleWorkItemID: "42", Description: "old", Reporter: "old", MeegleStoryID: "1", MeegleStoryName: "old"}
+	addCard(t, b, stale)
+	// Both requests read the same card before the full response arrives.
+	save := func(detail meegle.WorkItemDetail) {
+		t.Helper()
+		detail.ProjectKey, detail.WorkItemID = stale.MeegleProjectKey, stale.MeegleWorkItemID
+		if err := b.saveDetail(ctx, stale, detail, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	description := "new"
+	full := meegle.WorkItemDetail{Description: &description, HasLinkedStory: true, LinkedStoryID: "2", LinkedStoryName: "new"}
+	full.Reporter.Name = "Tester"
+	save(full)
+	before := b.changes()
+	save(meegle.WorkItemDetail{})
+	select {
+	case <-before:
+		t.Fatal("omitted fields triggered a board update")
+	default:
+	}
+	empty := ""
+	save(meegle.WorkItemDetail{Description: &empty})
+	got, err := b.db.GetBugCard(ctx, stale.ID)
+	if err != nil || got.Description != "" || got.Reporter != "Tester" || got.MeegleStoryID != "2" || got.MeegleStoryName != "new" {
+		t.Fatalf("partial refresh: %+v, %v", got, err)
 	}
 }

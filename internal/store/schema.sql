@@ -105,3 +105,9 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     details TEXT NOT NULL,
     created_at TIMESTAMP NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS meegle_bug_detail_cache (
+    bug_id TEXT PRIMARY KEY REFERENCES bug_cards(id) ON DELETE CASCADE,
+    detail_json TEXT NOT NULL,
+    fetched_at TEXT NOT NULL
+);

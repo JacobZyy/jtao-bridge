@@ -15,8 +15,9 @@ import (
 )
 
 type Client struct {
-	binary string
-	runner channel.Runner
+	binary   string
+	runner   channel.Runner
+	metadata issueMetadataCache
 }
 
 func New(binary string, runner channel.Runner) *Client {

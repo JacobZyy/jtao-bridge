@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 )
 
 type StateRequiredItem struct {
@@ -106,7 +108,40 @@ func fieldOptions(raw []metaOption) []FieldOption {
 	return options
 }
 
+type metadataEntry struct {
+	fields  map[string]fieldMetadata
+	expires time.Time
+}
+type issueMetadataCache struct {
+	mu       sync.Mutex
+	projects map[string]metadataEntry
+}
+
 func (c *Client) issueMetadata(ctx context.Context, projectKey string, keys []string) (map[string]fieldMetadata, error) {
+	if keys != nil {
+		return c.fetchIssueMetadata(ctx, projectKey, keys)
+	}
+	cache := &c.metadata
+	cache.mu.Lock()
+	entry := cache.projects[projectKey]
+	cache.mu.Unlock()
+	if time.Now().Before(entry.expires) {
+		return entry.fields, nil
+	}
+	fields, err := c.fetchIssueMetadata(ctx, projectKey, nil)
+	if err != nil {
+		return nil, err
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.projects == nil {
+		cache.projects = make(map[string]metadataEntry)
+	}
+	cache.projects[projectKey] = metadataEntry{fields, time.Now().Add(15 * time.Minute)}
+	return fields, nil
+}
+
+func (c *Client) fetchIssueMetadata(ctx context.Context, projectKey string, keys []string) (map[string]fieldMetadata, error) {
 	req := MetaFieldsRequest{ProjectKey: projectKey, WorkItemType: "issue", FieldKeys: keys, PageNum: 1}
 	fields := make(map[string]fieldMetadata)
 	for {

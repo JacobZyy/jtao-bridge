@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -18,6 +19,8 @@ import (
 )
 
 type BugDetailResponse struct {
+	Cached      bool                   `json:"cached"`
+	FetchedAt   string                 `json:"fetchedAt"`
 	OK          bool                   `json:"ok"`
 	Card        store.BugCardWithLinks `json:"card"`
 	Detail      *meegle.WorkItemDetail `json:"detail,omitempty"`
@@ -51,21 +54,78 @@ func (b *Bridge) bugDetail(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	linked, err := b.CardWithLinks(r.Context(), card)
+	ctx := r.Context()
+	result := BugDetailResponse{OK: true}
+	if card.MeegleProjectKey != "" && card.MeegleWorkItemID != "" {
+		if r.URL.Query().Get("refresh") != "1" {
+			detail, at, err := b.cachedDetail(ctx, card)
+			if err != nil {
+				writeResult(w, nil, err)
+				return
+			}
+			result.Detail, result.FetchedAt, result.Cached = detail, at, detail != nil
+		}
+		if !result.Cached {
+			detail, err := b.meegle.GetWorkItemDetail(ctx, card.MeegleProjectKey, card.MeegleWorkItemID)
+			if err != nil {
+				result.DetailError = err.Error()
+			} else {
+				at := time.Now().UTC()
+				if err := b.saveDetail(ctx, card, detail, at); err != nil {
+					writeResult(w, nil, err)
+					return
+				}
+				result.Detail = &detail
+				result.FetchedAt = at.Format(time.RFC3339Nano)
+				card, err = b.db.GetBugCard(ctx, card.ID)
+				if err != nil {
+					writeResult(w, nil, err)
+					return
+				}
+			}
+		}
+	}
+	linked, err := b.CardWithLinks(ctx, card)
 	if err != nil {
 		writeResult(w, nil, err)
 		return
 	}
-	result := BugDetailResponse{OK: true, Card: linked}
-	if card.MeegleProjectKey != "" && card.MeegleWorkItemID != "" {
-		detail, err := b.meegle.GetWorkItemDetail(r.Context(), card.MeegleProjectKey, card.MeegleWorkItemID)
-		if err != nil {
-			result.DetailError = err.Error()
-		} else {
-			result.Detail = &detail
-		}
-	}
+	result.Card = linked
 	writeJSON(w, http.StatusOK, result)
+}
+
+func (b *Bridge) cachedDetail(ctx context.Context, card store.BugCard) (*meegle.WorkItemDetail, string, error) {
+	data, at, err := b.db.GetBugDetailCache(ctx, card.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	var detail meegle.WorkItemDetail
+	if json.Unmarshal(data, &detail) != nil || detail.ProjectKey != card.MeegleProjectKey || detail.WorkItemID != card.MeegleWorkItemID {
+		return nil, "", nil
+	}
+	return &detail, at, nil
+}
+
+func (b *Bridge) saveDetail(ctx context.Context, card store.BugCard, detail meegle.WorkItemDetail, at time.Time) error {
+	data, err := json.Marshal(detail)
+	if err != nil {
+		return err
+	}
+	patch := store.BugDetailPatch{Description: detail.Description}
+	if reporter := cmp.Or(detail.Reporter.Name, detail.Reporter.UserKey); reporter != "" {
+		patch.Reporter = &reporter
+	}
+	if detail.HasLinkedStory {
+		patch.StoryID, patch.StoryName = &detail.LinkedStoryID, &detail.LinkedStoryName
+	}
+	changed, err := b.db.UpsertBugDetailCache(ctx, card, patch, data, at)
+	if err == nil && changed {
+		b.notify()
+	}
+	return err
 }
 
 func (b *Bridge) bugImage(w http.ResponseWriter, r *http.Request) {
@@ -91,6 +151,10 @@ func (b *Bridge) bugImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	image, err := b.openBugImage(ctx, card, index, src)
+	if errors.Is(err, errUnsupportedResource) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": errUnsupportedResource.Error(), "code": "unsupported_resource_type"})
+		return
+	}
 	if errors.Is(err, errUnsupportedImage) {
 		writeError(w, http.StatusUnsupportedMediaType, err)
 		return
@@ -111,6 +175,11 @@ func (b *Bridge) bugImage(w http.ResponseWriter, r *http.Request) {
 func (b *Bridge) bugImageURL(ctx context.Context, card store.BugCard, index int) string {
 	if card.MeegleProjectKey == "" || card.MeegleWorkItemID == "" {
 		return ""
+	}
+	if cached, _, _ := b.cachedDetail(ctx, card); cached != nil {
+		if src := imageURLAt(cached.ImageURLs, index); src != "" {
+			return src
+		}
 	}
 	_, images := meegle.SplitDescription(card.Description)
 	if src := imageURLAt(images, index); src != "" {

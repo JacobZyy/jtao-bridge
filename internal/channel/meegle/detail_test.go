@@ -6,7 +6,9 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const categoryMetadata = `{"field_key":"field_category","field_name":"Category","field_type":"tree-select",
@@ -67,7 +69,9 @@ func TestListUnfinishedResolveFields(t *testing.T) {
 
 func TestDetailRejectsRepeatedPageToken(t *testing.T) {
 	const page = `{"next_page_token":"next"}`
-	client := readFixtureClient(t,
+	client := detailFixtureClient(t,
+		readFixture{"workitem", "meta-fields", detailMetaParams, `{"list":[]}`},
+		readFixture{"comment", "list", itemParams, `{"list":[]}`},
 		readFixture{"workitem", "get", allFieldsParams, page},
 		readFixture{"workitem", "get", `{"project_key":"project","work_item_id":"42","fields":["_all"],"page_token":"next"}`, page},
 	)
@@ -95,8 +99,23 @@ const (
 	detailMetaParams = `{"project_key":"project","work_item_type":"issue","page_num":1}`
 )
 
+// Each paginated operation is sequential, but operations can interleave.
+func detailFixtureClient(t *testing.T, fixtures ...readFixture) *Client {
+	byOp := map[string][]readFixture{}
+	for _, f := range fixtures {
+		byOp[f.operation] = append(byOp[f.operation], f)
+	}
+	clients := map[string]*Client{}
+	for op, group := range byOp {
+		clients[op] = readFixtureClient(t, group...)
+	}
+	return New("", runnerFunc(func(ctx context.Context, binary string, args ...string) ([]byte, []byte, error) {
+		return clients[args[1]].runner.Run(ctx, binary, args...)
+	}))
+}
+
 func TestGetWorkItemDetail(t *testing.T) {
-	client := readFixtureClient(t,
+	client := detailFixtureClient(t,
 		readFixture{"workitem", "get", allFieldsParams, `{
 			"work_item_attribute":{"work_item_status":{"key":"OPEN","name":"Open"}},
 			"role_members":{"reporter":{"key":"qa","name":"Tester"},"operator":[{"key":"owner","name":"Owner"}]},
@@ -124,7 +143,8 @@ func TestGetWorkItemDetail(t *testing.T) {
 	)
 	got, err := client.GetWorkItemDetail(t.Context(), "project", "42")
 	want := WorkItemDetail{
-		ProjectKey: "project", WorkItemID: "42", StatusKey: "OPEN", StatusName: "Open",
+		HasLinkedStory: true,
+		ProjectKey:     "project", WorkItemID: "42", StatusKey: "OPEN", StatusName: "Open",
 		Reporter: UserInfo{UserKey: "qa", Name: "Tester"}, Operators: []UserInfo{{UserKey: "owner", Name: "Owner"}},
 		CurrentOperators: []UserInfo{{UserKey: "dev", Name: "Dev"}}, LinkedStoryID: "123", LinkedStoryName: "Cart",
 		CleanDescription: "Open cart\nRetry", ImageURLs: []string{"https://img.test/a.png", "https://img.test/b?x=1&y=2"},
@@ -139,6 +159,10 @@ func TestGetWorkItemDetail(t *testing.T) {
 			{"next", "Dev", "2026-01-02T12:00:00Z", "Checking"},
 		},
 	}
+	if got.Description == nil || !strings.Contains(*got.Description, "![screen]") {
+		t.Fatal("missing original description")
+	}
+	got.Description = nil
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("detail = %+v, %v, want %+v", got, err, want)
 	}
@@ -146,17 +170,18 @@ func TestGetWorkItemDetail(t *testing.T) {
 
 func TestWorkItemDetailFallback(t *testing.T) {
 	for _, message := range []string{"unsupported field _all", "permission denied"} {
-		calls := 0
+		var calls atomic.Int32
 		client := New("", runnerFunc(func(_ context.Context, binary string, args ...string) ([]byte, []byte, error) {
-			calls++
-			switch calls {
-			case 1:
-				assertCommand(t, binary, args, "workitem", "get", allFieldsParams)
-				return []byte(`{"error":{"message":"` + message + `"}}`), nil, nil
-			case 2:
+			calls.Add(1)
+			switch args[1] {
+			case "get":
+				if strings.Contains(args[len(args)-1], "_all") {
+					assertCommand(t, binary, args, "workitem", "get", allFieldsParams)
+					return []byte(`{"error":{"message":"` + message + `"}}`), nil, nil
+				}
 				assertCommand(t, binary, args, "workitem", "get", itemParams)
 				return []byte(`{"data":{"work_item_fields":[{"key":"work_item_status","value":"OPEN"}]}}`), nil, nil
-			case 3:
+			case "meta-fields":
 				assertCommand(t, binary, args, "workitem", "meta-fields", detailMetaParams)
 				return []byte(`{"data":{"list":[]}}`), nil, nil
 			default:
@@ -166,12 +191,46 @@ func TestWorkItemDetailFallback(t *testing.T) {
 		}))
 		detail, err := client.GetWorkItemDetail(t.Context(), "project", "42")
 		if message == "permission denied" {
-			if calls != 1 || err == nil || !strings.Contains(err.Error(), message) {
-				t.Fatalf("unexpected retry or error: %d, %v", calls, err)
+			if calls.Load() != 3 || err == nil || !strings.Contains(err.Error(), message) {
+				t.Fatalf("unexpected retry or error: %d, %v", calls.Load(), err)
 			}
-		} else if err != nil || calls != 4 || detail.StatusKey != "OPEN" || len(detail.Comments) != 1 ||
+		} else if err != nil || calls.Load() != 4 || detail.StatusKey != "OPEN" || len(detail.Comments) != 1 ||
 			detail.Comments[0].AuthorName != "Reporter" || detail.DisplayFields == nil || detail.ImageURLs == nil {
-			t.Fatalf("fallback detail = %+v, %v, calls = %d", detail, err, calls)
+			t.Fatalf("fallback detail = %+v, %v, calls = %d", detail, err, calls.Load())
+		}
+	}
+}
+
+func TestConcurrentDetailAndMetadataExpiry(t *testing.T) {
+	var started, metadata atomic.Int32
+	ready := make(chan struct{})
+	client := New("", runnerFunc(func(ctx context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		if started.Add(1) == 3 {
+			close(ready)
+		}
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+		if args[1] == "meta-fields" {
+			metadata.Add(1)
+		}
+		return []byte(`{"data":{"list":[],"work_item_attribute":{"work_item_status":{"key":"OPEN"}}}}`), nil, nil
+	}))
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for i, project := range []string{"one", "one", "two", "one"} {
+		if i == 3 {
+			entry := client.metadata.projects[project]
+			entry.expires = time.Now().Add(-time.Second)
+			client.metadata.projects[project] = entry
+		}
+		if _, err := client.GetWorkItemDetail(ctx, project, "42"); err != nil {
+			t.Fatal(err)
+		}
+		if metadata.Load() != []int32{1, 1, 2, 3}[i] {
+			t.Fatalf("step %d metadata calls %d", i, metadata.Load())
 		}
 	}
 }

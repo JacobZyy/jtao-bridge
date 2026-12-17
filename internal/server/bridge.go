@@ -24,17 +24,18 @@ const Version = "0.1.0"
 
 // Bridge owns the runtime shared by HTTP, MCP, and the local CLI.
 type Bridge struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	db        *store.Store
-	engine    *bug.Engine
-	meegle    *meegle.Client
-	channel   func(config.ChannelMode) (gateway.ChannelAdapter, error)
-	config    atomic.Pointer[config.Config]
-	configMu  sync.Mutex
-	serving   bool
-	botCancel context.CancelFunc
-	botDone   chan struct{}
+	ctx               context.Context
+	cancel            context.CancelFunc
+	db                *store.Store
+	engine            *bug.Engine
+	meegle            *meegle.Client
+	unsupportedImages unsupportedImageCache
+	channel           func(config.ChannelMode) (gateway.ChannelAdapter, error)
+	config            atomic.Pointer[config.Config]
+	configMu          sync.Mutex
+	serving           bool
+	botCancel         context.CancelFunc
+	botDone           chan struct{}
 
 	registrationMu     sync.Mutex
 	registration       *botRegistrationSession

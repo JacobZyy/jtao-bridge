@@ -6,9 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 type WorkItemDetail struct {
+	// Preserve image markup for board consumers. Missing fields in partial CLI responses must not clear local data.
+	Description      *string        `json:"-"`
+	HasLinkedStory   bool           `json:"-"`
 	WorkItemID       string         `json:"workItemId"`
 	ProjectKey       string         `json:"projectKey"`
 	StatusKey        string         `json:"statusKey"`
@@ -32,19 +36,33 @@ type DisplayField struct {
 }
 
 func (c *Client) GetWorkItemDetail(ctx context.Context, projectKey, workItemID string) (WorkItemDetail, error) {
-	item, err := c.getAllFields(ctx, WorkItemRef{ProjectKey: projectKey, WorkItemID: workItemID})
-	if err != nil {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var item workItemData
+	var metadata map[string]fieldMetadata
+	var comments []CommentItem
+	var wg sync.WaitGroup
+	run := func(f func() error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := f(); err != nil {
+				cancel(err)
+			}
+		}()
+	}
+	run(func() error {
+		var err error
+		item, err = c.getAllFields(ctx, WorkItemRef{ProjectKey: projectKey, WorkItemID: workItemID})
+		return err
+	})
+	run(func() error { var err error; metadata, err = c.issueMetadata(ctx, projectKey, nil); return err })
+	run(func() error { var err error; comments, err = c.ListComments(ctx, projectKey, workItemID); return err })
+	wg.Wait()
+	if err := context.Cause(ctx); err != nil {
 		return WorkItemDetail{}, err
 	}
 	snapshot, err := item.snapshot()
-	if err != nil {
-		return WorkItemDetail{}, err
-	}
-	metadata, err := c.issueMetadata(ctx, projectKey, nil)
-	if err != nil {
-		return WorkItemDetail{}, err
-	}
-	comments, err := c.ListComments(ctx, projectKey, workItemID)
 	if err != nil {
 		return WorkItemDetail{}, err
 	}
@@ -57,10 +75,19 @@ func (c *Client) GetWorkItemDetail(ctx context.Context, projectKey, workItemID s
 		LinkedStoryID: snapshot.LinkedStoryID, LinkedStoryName: snapshot.LinkedStoryName,
 		CleanDescription: text, ImageURLs: images, Comments: comments, DisplayFields: []DisplayField{},
 	}
+	if _, ok := item.Attribute["description"]; ok {
+		detail.Description = &description
+	}
 	seen := make(map[string]bool)
 	for _, field := range item.Fields {
 		switch field.Key {
-		case "", "description", "work_item_status", "current_status_operator", "_field_linked_story":
+		case "description":
+			detail.Description = &description
+			continue
+		case defaultStoryFieldKey:
+			detail.HasLinkedStory = true
+			continue
+		case "", "work_item_status", "current_status_operator":
 			continue
 		}
 		meta := metadata[field.Key]

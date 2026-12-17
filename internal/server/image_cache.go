@@ -8,10 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sync"
+	"time"
 
 	"github.com/JacobZyy/jtao-bridge/internal/config"
 	"github.com/JacobZyy/jtao-bridge/internal/store"
@@ -20,10 +23,38 @@ import (
 const maxBugImageBytes = 10 << 20
 
 var (
-	unsafeBugID         = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
-	errUnsafeImageFile  = errors.New("expected a regular bug image file")
-	errUnsupportedImage = errors.New("unsupported bug image type")
+	errUnsupportedResource = errors.New("Meegle CLI does not support downloading this attachment type")
+	resourcePolicy         = regexp.MustCompile(`(?i)resource type\s+\S+\s+is not configured`)
+	unsafeBugID            = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
+	errUnsafeImageFile     = errors.New("expected a regular bug image file")
+	errUnsupportedImage    = errors.New("unsupported bug image type")
 )
+
+type unsupportedImageCache struct {
+	mu      sync.Mutex
+	expires map[[32]byte]time.Time
+}
+
+func (c *unsupportedImageCache) contains(key [32]byte) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return time.Now().Before(c.expires[key])
+}
+
+func (c *unsupportedImageCache) add(key [32]byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	if c.expires == nil {
+		c.expires = make(map[[32]byte]time.Time)
+	}
+	for k, expiry := range c.expires {
+		if !now.Before(expiry) {
+			delete(c.expires, k)
+		}
+	}
+	c.expires[key] = now.Add(30 * time.Minute)
+}
 
 type cachedBugImage struct {
 	*os.File
@@ -32,7 +63,7 @@ type cachedBugImage struct {
 	digest []byte
 }
 
-func bugImageDir(id string) (string, error) {
+func bugImageDir(id string, create bool) (string, error) {
 	dbPath, err := config.DBPath()
 	if err != nil {
 		return "", err
@@ -40,10 +71,15 @@ func bugImageDir(id string) (string, error) {
 	dir := filepath.Dir(dbPath)
 	for _, part := range []string{"bug-images", unsafeBugID.ReplaceAllString(id, "_")} {
 		dir = filepath.Join(dir, part)
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return "", err
+		if create {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return "", err
+			}
 		}
 		info, err := os.Lstat(dir)
+		if !create && errors.Is(err, os.ErrNotExist) {
+			continue
+		}
 		if err != nil || !info.IsDir() {
 			return "", errors.New("invalid bug image directory")
 		}
@@ -52,7 +88,7 @@ func bugImageDir(id string) (string, error) {
 }
 
 func (b *Bridge) openBugImage(ctx context.Context, card store.BugCard, index int, src string) (*cachedBugImage, error) {
-	dir, err := bugImageDir(card.ID)
+	dir, err := bugImageDir(card.ID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -68,18 +104,31 @@ func (b *Bridge) openBugImage(ctx context.Context, card store.BugCard, index int
 		return nil, err
 	}
 
+	key := sha256.Sum256([]byte(card.ID + "\x00" + src))
+	if b.unsupportedImages.contains(key) {
+		return nil, errUnsupportedResource
+	}
 	// Keep partial CLI output and rejected payloads out of the published slot.
-	tmp, err := os.MkdirTemp(dir, ".download-*")
+	tmp, err := os.MkdirTemp(filepath.Dir(filepath.Dir(dir)), ".download-*")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(tmp)
 	path := filepath.Join(tmp, name)
 	if err := b.meegle.DownloadAttachment(ctx, card.MeegleProjectKey, card.MeegleWorkItemID, src, path); err != nil {
+		if resourcePolicy.MatchString(err.Error()) {
+			b.unsupportedImages.add(key)
+			slog.Warn("Meegle attachment resource type is not configured", "bugId", card.ID, "index", index)
+			return nil, errUnsupportedResource
+		}
 		return nil, err
 	}
 	image, err := inspectBugImage(path, source)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := bugImageDir(card.ID, true); err != nil {
+		image.Close()
 		return nil, err
 	}
 	if err := image.publish(dest); err != nil {

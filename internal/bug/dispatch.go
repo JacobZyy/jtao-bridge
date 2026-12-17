@@ -164,6 +164,18 @@ func fixObjective(card store.BugCard, project config.BugProjectConfig, mode conf
 
 func (e *Engine) runSolo(link store.BugWorkItemLink, opts jtaocli.SoloOptions) {
 	result, runErr := e.work.RunSolo(e.lifetime, link.WorkspacePath, link.WorkItemID, opts)
+	// Solo can exit with an error even though the fix only needs integration.
+	var pending *jtaocli.WorkItem
+	if runErr != nil || result.Run.Status != jtaocli.WorkDone {
+		queryCtx, cancel := context.WithTimeout(e.lifetime, 10*time.Second)
+		status, err := e.work.Status(queryCtx, link.WorkspacePath, link.WorkItemID)
+		cancel()
+		if err == nil && status.WorkItem.Status == jtaocli.WorkMergePending {
+			pending = &status.WorkItem
+		} else if result.Run.Status == jtaocli.WorkMergePending {
+			pending = &jtaocli.WorkItem{ID: link.WorkItemID, IntegrationError: result.FinalNote}
+		}
+	}
 	unlock := e.lockCard(link.BugID)
 	defer unlock()
 	defer e.activeRuns.Delete(link.BugID)
@@ -180,7 +192,9 @@ func (e *Engine) runSolo(link store.BugWorkItemLink, opts jtaocli.SoloOptions) {
 		updated.Branch = result.Run.Worktree.IntegratedBranch
 		updated.CommitHash = result.Run.Worktree.IntegratedCommit
 	}
-	if runErr != nil {
+	if pending != nil {
+		updated.State = jtaocli.WorkMergePending
+	} else if runErr != nil {
 		updated.State = "run_failed"
 	}
 	if updated != current {
@@ -188,7 +202,7 @@ func (e *Engine) runSolo(link store.BugWorkItemLink, opts jtaocli.SoloOptions) {
 			slog.Error("save Solo work item result", "workItemId", link.WorkItemID, "error", err)
 		}
 	}
-	if runErr == nil && result.Run.Status == "done" {
+	if runErr == nil && result.Run.Status == jtaocli.WorkDone {
 		return
 	}
 	detail := strings.TrimSpace(result.FinalNote)
@@ -199,12 +213,35 @@ func (e *Engine) runSolo(link store.BugWorkItemLink, opts jtaocli.SoloOptions) {
 	}
 	card, err := e.db.GetBugCard(ctx, link.BugID)
 	if err == nil && card.ColumnStatus == store.ColumnFixing && card.ExternalSyncStatus != store.SyncInProgress {
-		markWorkNeedsHuman(&card, detail, "Can you inspect the linked jtao run and resume the fix?")
+		if pending != nil {
+			markMergePending(&card, *pending)
+		} else {
+			markWorkNeedsHuman(&card, detail, "Can you inspect the linked jtao run and resume the fix?")
+		}
 		err = e.updateMutableCard(ctx, card)
 	}
 	if err != nil {
 		slog.Error("record Solo run failure", "workItemId", link.WorkItemID, "error", err)
 	}
+}
+
+func markMergePending(card *store.BugCard, item jtaocli.WorkItem) {
+	reason := fmt.Sprintf("Work item %q is awaiting merge.", item.ID)
+	detail := item.IntegrationError
+	files, label := item.ConflictFiles, "Conflicting files"
+	if len(files) == 0 {
+		files, label = item.DirtyFiles, "Uncommitted changes"
+	}
+	if len(files) > 0 {
+		detail = label + ": " + strings.Join(files[:min(3, len(files))], ", ")
+		if len(files) > 3 {
+			detail += fmt.Sprintf(" (+%d more)", len(files)-3)
+		}
+	}
+	if detail = strings.Join(strings.Fields(detail), " "); detail != "" {
+		reason += fmt.Sprintf(" %.240s", detail)
+	}
+	markWorkNeedsHuman(card, reason, "Can you resolve the integration issue and complete the merge?")
 }
 
 func markWorkNeedsHuman(card *store.BugCard, reason, question string) {

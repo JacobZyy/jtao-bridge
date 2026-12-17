@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	WorkDone      = "done"
-	WorkBlocked   = "blocked"
-	WorkCancelled = "cancelled"
+	WorkDone         = "done"
+	WorkMergePending = "merge_pending"
+	WorkBlocked      = "blocked"
+	WorkCancelled    = "cancelled"
 )
 
 type CreateRequest struct {
@@ -25,11 +26,14 @@ type CreateRequest struct {
 }
 
 type WorkItem struct {
-	ID        string     `json:"id"`
-	Title     string     `json:"title"`
-	Objective string     `json:"objective"`
-	Status    string     `json:"status"`
-	Nodes     []TaskNode `json:"nodes"`
+	ID               string     `json:"id"`
+	Title            string     `json:"title"`
+	Objective        string     `json:"objective"`
+	Status           string     `json:"status"`
+	Nodes            []TaskNode `json:"nodes"`
+	IntegrationError string     `json:"integrationError,omitempty"`
+	ConflictFiles    []string   `json:"conflictFiles,omitempty"`
+	DirtyFiles       []string   `json:"dirtyFiles,omitempty"`
 }
 
 type TaskNode struct {

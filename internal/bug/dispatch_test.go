@@ -245,3 +245,28 @@ func TestDispatchFailureIsRecordedWithoutLosingTheIMReport(t *testing.T) {
 		t.Fatalf("dispatch failure was not recorded: %+v", card)
 	}
 }
+
+func TestSoloFailureWithPendingMerge(t *testing.T) {
+	worker := workStub{
+		run: func(context.Context, string, string, jtaocli.SoloOptions) (jtaocli.SoloResult, error) {
+			return jtaocli.SoloResult{}, errors.New("exit status 1")
+		},
+		status: func(_ context.Context, _, id string) (jtaocli.WorkStatus, error) {
+			status := itemStatus(id, jtaocli.WorkMergePending, true)
+			status.WorkItem.ConflictFiles = []string{"checkout.go"}
+			return status, nil
+		},
+	}
+	engine, cfg := engineFixture(t, false, nil, worker)
+	card := addCard(t, engine, cfg, store.ColumnFixing)
+	link := store.BugWorkItemLink{BugID: card.ID, WorkspacePath: card.WorkspaceRoot, WorkItemID: "fix-1", State: "running"}
+	if err := engine.db.CreateBugWorkItemLink(t.Context(), link); err != nil {
+		t.Fatal(err)
+	}
+	engine.runSolo(link, jtaocli.SoloOptions{})
+	got := onlyCard(t, engine)
+	saved, err := engine.db.GetBugWorkItemLink(t.Context(), card.ID, card.WorkspaceRoot, link.WorkItemID)
+	if err != nil || saved.State != jtaocli.WorkMergePending || got.ColumnStatus != store.ColumnNeedsHuman || !strings.Contains(got.TriageSummary, "checkout.go") || got.ExternalSyncStatus != store.SyncNotSynced {
+		t.Fatalf("card = %+v, link = %+v, error = %v", got, saved, err)
+	}
+}

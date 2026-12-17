@@ -74,6 +74,7 @@ func (e *Engine) reconcileCard(ctx context.Context, id string) (bool, error) {
 	var (
 		changed    bool
 		failedItem string
+		pending    *jtaocli.WorkItem
 		unfinished bool
 		statuses   = make([]jtaocli.WorkStatus, len(links))
 		failures   []error
@@ -99,6 +100,8 @@ func (e *Engine) reconcileCard(ctx context.Context, id string) (bool, error) {
 		}
 		switch {
 		case status.Verified():
+		case status.WorkItem.Status == jtaocli.WorkMergePending:
+			pending = &statuses[i].WorkItem
 		case status.WorkItem.Status == jtaocli.WorkBlocked || status.WorkItem.Status == jtaocli.WorkCancelled:
 			failedItem = fmt.Sprintf("Work item %q is %s.", link.WorkItemID, status.WorkItem.Status)
 		case status.WorkItem.Status == jtaocli.WorkDone && status.DoneGate != nil:
@@ -107,10 +110,12 @@ func (e *Engine) reconcileCard(ctx context.Context, id string) (bool, error) {
 			unfinished = true
 		}
 	}
-	if _, running := e.activeRuns.Load(card.ID); running || len(failures) > 0 || unfinished || card.ColumnStatus != store.ColumnFixing {
+	if _, running := e.activeRuns.Load(card.ID); running || len(failures) > 0 || (unfinished && pending == nil) || card.ColumnStatus != store.ColumnFixing {
 		return changed, errors.Join(failures...)
 	}
-	if failedItem == "" {
+	if pending != nil {
+		markMergePending(&card, *pending)
+	} else if failedItem == "" {
 		card.ColumnStatus = store.ColumnPendingVerify
 		card.VerifyGuide, card.ResolutionReasonDraft = verificationDrafts(card, links, statuses)
 	} else {

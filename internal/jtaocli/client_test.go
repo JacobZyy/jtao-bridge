@@ -96,3 +96,15 @@ func TestStatusRejectsFailedProcessMalformedJSONAndWrongWorkItem(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusMergePending(t *testing.T) {
+	client := New("", runFunc(func(context.Context, string, ...string) ([]byte, []byte, error) {
+		return []byte(`{"workItem":{"id":"fix-1","status":"merge_pending","integrationError":"merge failed","conflictFiles":["a.go"],"dirtyFiles":["b.go"]},"doneGate":{"ok":true}}`), nil, nil
+	}))
+	status, err := client.Status(t.Context(), "/repo", "fix-1")
+	item := status.WorkItem
+	if err != nil || status.Verified() || item.Status != WorkMergePending || item.IntegrationError != "merge failed" ||
+		!slices.Equal(item.ConflictFiles, []string{"a.go"}) || !slices.Equal(item.DirtyFiles, []string{"b.go"}) {
+		t.Fatalf("status = %+v, %v", status, err)
+	}
+}

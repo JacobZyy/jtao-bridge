@@ -19,7 +19,7 @@ func TestReconcileRequiresSuccessfulChecksForEveryLink(t *testing.T) {
 		column store.ColumnStatus
 	}{
 		{"queued", itemStatus("fix-b", "active", false), nil, store.ColumnFixing},
-		{"merge pending", itemStatus("fix-b", "merge_pending", true), nil, store.ColumnFixing},
+		{"merge pending", itemStatus("fix-b", jtaocli.WorkMergePending, true), nil, store.ColumnNeedsHuman},
 		{"done without checks", itemStatus("fix-b", jtaocli.WorkDone, false), nil, store.ColumnNeedsHuman},
 		{"blocked", itemStatus("fix-b", jtaocli.WorkBlocked, false), nil, store.ColumnNeedsHuman},
 		{"cancelled", itemStatus("fix-b", jtaocli.WorkCancelled, false), nil, store.ColumnNeedsHuman},
@@ -94,5 +94,43 @@ func TestBackgroundReconcilerPublishesAndStops(t *testing.T) {
 	}
 	if got := onlyCard(t, engine); got.ColumnStatus != store.ColumnPendingVerify {
 		t.Fatalf("background reconciliation = %+v", got)
+	}
+}
+
+func TestReconcileMergePendingSummary(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		conflicts, dirty []string
+		message, want    string
+	}{
+		{"conflicts", []string{"a.go", "b.go", "c.go", "d.go"}, nil, "merge failed", " Conflicting files: a.go, b.go, c.go (+1 more)"},
+		{"dirty", nil, []string{"local.go"}, "", " Uncommitted changes: local.go"},
+		{"error", nil, nil, "cannot merge\nbranch", " cannot merge branch"},
+		{"no details", nil, nil, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, cfg := engineFixture(t, false, nil, workStub{status: func(_ context.Context, _, id string) (jtaocli.WorkStatus, error) {
+				status := itemStatus(id, jtaocli.WorkMergePending, true)
+				status.WorkItem.ConflictFiles = tc.conflicts
+				status.WorkItem.DirtyFiles = tc.dirty
+				status.WorkItem.IntegrationError = tc.message
+				return status, nil
+			}})
+			card := addCard(t, engine, cfg, store.ColumnFixing)
+			link := store.BugWorkItemLink{BugID: card.ID, WorkspacePath: card.WorkspaceRoot, WorkItemID: "fix-1", State: "running"}
+			if err := engine.db.CreateBugWorkItemLink(t.Context(), link); err != nil {
+				t.Fatal(err)
+			}
+			if changed, err := engine.ReconcileOnce(t.Context()); err != nil || !changed {
+				t.Fatalf("reconcile = %t, %v", changed, err)
+			}
+			got := onlyCard(t, engine)
+			if got.ColumnStatus != store.ColumnNeedsHuman || got.TriageSummary != `Work item "fix-1" is awaiting merge.`+tc.want || len(got.DecisionQuestions) != 1 || got.ExternalSyncStatus != store.SyncNotSynced {
+				t.Fatalf("card = %+v", got)
+			}
+			if changed, err := engine.ReconcileOnce(t.Context()); err != nil || changed {
+				t.Fatalf("repeat = %t, %v", changed, err)
+			}
+		})
 	}
 }

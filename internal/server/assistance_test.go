@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/JacobZyy/jtao-bridge/internal/channel/meegle"
+	"github.com/JacobZyy/jtao-bridge/internal/store"
 )
 
 func TestAssistOnlyHTTPAndSSE(t *testing.T) {
@@ -84,9 +85,17 @@ func TestAssistOnlyHTTPAndSSE(t *testing.T) {
 	if !card.AssistOnly || !slices.Equal(card.CurrentOperatorNames, []string{"小林", "小陈"}) {
 		t.Fatalf("SSE %+v", card)
 	}
+	thread := fmt.Sprintf(`{"bugId":%q,"environmentId":"env","threadId":"t"}`, card.ID)
+	linked := responseAs[store.BugCardWithLinks](t, post(t, b, "/api/bugs/threads/link", thread, http.StatusOK))
+	if !linked.AssistOnly || len(linked.LinkedThreads) != 1 || linked.LinkedThreads[0].EnvironmentID != "env" || linked.LinkedThreads[0].ThreadID != "t" {
+		t.Fatalf("linked %+v", linked)
+	}
+	unlinked := responseAs[store.BugCardWithLinks](t, post(t, b, "/api/bugs/threads/unlink", thread, http.StatusOK))
+	if !unlinked.AssistOnly || len(unlinked.LinkedThreads) != 0 {
+		t.Fatalf("unlinked %+v", unlinked)
+	}
 	for route, extra := range map[string]string{
 		"triage": "", "dispatch-fix": "", "move": `,"targetColumn":"fixing"`, "resolve": `,"resolutionReason":"fixed","replyInChat":false`,
-		"threads/link": `,"environmentId":"env","threadId":"t"`, "threads/unlink": `,"environmentId":"env","threadId":"t"`,
 		"workitems/link": `,"workspacePath":"/tmp","workItemId":"w"`, "workitems/unlink": `,"workspacePath":"/tmp","workItemId":"w"`,
 	} {
 		resp := post(t, b, "/api/bugs/"+route, fmt.Sprintf(`{"bugId":%q%s}`, card.ID, extra), 400)

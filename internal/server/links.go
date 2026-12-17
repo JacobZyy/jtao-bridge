@@ -37,7 +37,7 @@ func (b *Bridge) linkThread(ctx context.Context, req linkThreadRequest) (store.B
 	if err := req.normalize(); err != nil {
 		return store.BugCardWithLinks{}, err
 	}
-	return b.changeBugLinks(ctx, req.BugID, func() error {
+	return b.changeBugLinks(ctx, threadLink, req.BugID, func() error {
 		return b.db.UpsertBugThreadLink(ctx, store.BugThreadLink{
 			BugID: req.BugID, EnvironmentID: req.EnvironmentID, ThreadID: req.ThreadID,
 			ProjectID: strings.TrimSpace(req.ProjectID), Title: req.Title,
@@ -49,7 +49,7 @@ func (b *Bridge) unlinkThread(ctx context.Context, key threadLinkKey) (store.Bug
 	if err := key.normalize(); err != nil {
 		return store.BugCardWithLinks{}, err
 	}
-	return b.changeBugLinks(ctx, key.BugID, func() error {
+	return b.changeBugLinks(ctx, threadLink, key.BugID, func() error {
 		return b.db.DeleteBugThreadLink(ctx, key.BugID, key.EnvironmentID, key.ThreadID)
 	})
 }
@@ -82,7 +82,7 @@ func (b *Bridge) LinkWorkItem(ctx context.Context, req LinkWorkItemRequest) (sto
 	if err := req.normalize(); err != nil {
 		return store.BugCardWithLinks{}, err
 	}
-	return b.changeBugLinks(ctx, req.BugID, func() error {
+	return b.changeBugLinks(ctx, workItemLink, req.BugID, func() error {
 		return b.db.UpsertBugWorkItemLink(ctx, store.BugWorkItemLink{
 			BugID: req.BugID, WorkspacePath: req.WorkspacePath, WorkItemID: req.WorkItemID,
 			Title: req.Title, State: req.State, Branch: req.Branch, CommitHash: req.CommitHash,
@@ -94,17 +94,24 @@ func (b *Bridge) unlinkWorkItem(ctx context.Context, key WorkItemLinkKey) (store
 	if err := key.normalize(); err != nil {
 		return store.BugCardWithLinks{}, err
 	}
-	return b.changeBugLinks(ctx, key.BugID, func() error {
+	return b.changeBugLinks(ctx, workItemLink, key.BugID, func() error {
 		return b.db.DeleteBugWorkItemLink(ctx, key.BugID, key.WorkspacePath, key.WorkItemID)
 	})
 }
 
-func (b *Bridge) changeBugLinks(ctx context.Context, bugID string, change func() error) (store.BugCardWithLinks, error) {
+type bugLinkKind int
+
+const (
+	threadLink bugLinkKind = iota
+	workItemLink
+)
+
+func (b *Bridge) changeBugLinks(ctx context.Context, kind bugLinkKind, bugID string, change func() error) (store.BugCardWithLinks, error) {
 	card, err := b.db.GetBugCard(ctx, bugID)
 	if err != nil {
 		return store.BugCardWithLinks{}, fmt.Errorf("get bug %q: %w", bugID, err)
 	}
-	if card.AssistOnly {
+	if card.AssistOnly && kind != threadLink {
 		return store.BugCardWithLinks{}, fmt.Errorf("%w: assistance card is read-only", errInvalidLink)
 	}
 	if err := change(); err != nil {

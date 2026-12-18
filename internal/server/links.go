@@ -82,12 +82,15 @@ func (b *Bridge) LinkWorkItem(ctx context.Context, req LinkWorkItemRequest) (sto
 	if err := req.normalize(); err != nil {
 		return store.BugCardWithLinks{}, err
 	}
-	return b.changeBugLinks(ctx, workItemLink, req.BugID, func() error {
-		return b.db.UpsertBugWorkItemLink(ctx, store.BugWorkItemLink{
-			BugID: req.BugID, WorkspacePath: req.WorkspacePath, WorkItemID: req.WorkItemID,
-			Title: req.Title, State: req.State, Branch: req.Branch, CommitHash: req.CommitHash,
-		})
+	card, err := b.engine.LinkWorkItem(ctx, store.BugWorkItemLink{
+		BugID: req.BugID, WorkspacePath: req.WorkspacePath, WorkItemID: req.WorkItemID,
+		Title: req.Title, State: req.State, Branch: req.Branch, CommitHash: req.CommitHash,
 	})
+	if err != nil {
+		return store.BugCardWithLinks{}, err
+	}
+	b.notify()
+	return b.CardWithLinks(ctx, card)
 }
 
 func (b *Bridge) unlinkWorkItem(ctx context.Context, key WorkItemLinkKey) (store.BugCardWithLinks, error) {

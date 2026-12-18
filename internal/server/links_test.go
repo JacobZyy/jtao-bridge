@@ -2,7 +2,9 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -10,6 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/JacobZyy/jtao-bridge/internal/bug"
+	"github.com/JacobZyy/jtao-bridge/internal/channel/meegle"
+	"github.com/JacobZyy/jtao-bridge/internal/gateway"
+	"github.com/JacobZyy/jtao-bridge/internal/jtaocli"
 	"github.com/JacobZyy/jtao-bridge/internal/store"
 )
 
@@ -17,11 +23,12 @@ func TestBugLinkRoutes(t *testing.T) {
 	b := bridgeFixture(t)
 	addCard(t, b, store.BugCard{ID: "a"})
 	addCard(t, b, store.BugCard{ID: "b"})
+	wantColumn := store.ColumnTriaging
 	change := func(route, body string) store.BugCardWithLinks {
 		t.Helper()
 		w := post(t, b, "/api/bugs/"+route, body, http.StatusOK)
 		card := responseAs[store.BugCardWithLinks](t, w)
-		if card.LinkedThreads == nil || card.LinkedWorkItems == nil || card.ColumnStatus != store.ColumnTriaging {
+		if card.LinkedThreads == nil || card.LinkedWorkItems == nil || card.ColumnStatus != wantColumn {
 			t.Fatalf("unexpected card from %s: %s", route, w.Body)
 		}
 		return card
@@ -43,6 +50,7 @@ func TestBugLinkRoutes(t *testing.T) {
 	change("threads/link", `{"bugId":"a","environmentId":"dev","threadId":"t2"}`)
 	change("threads/link", `{"bugId":"b","environmentId":"dev","threadId":"t1"}`)
 	change("threads/link", `{"bugId":"a","environmentId":"dev","threadId":"t1","title":"Fix"}`)
+	wantColumn = store.ColumnFixing
 	const item = `{"bugId":"a","workspacePath":"/repo","workItemId":"wi1","title":"Layout","state":"running","branch":"fix","commitHash":"abc"}`
 	change("workitems/link", item)
 	change("workitems/link", item)
@@ -123,6 +131,7 @@ func TestBugLinkRequestErrors(t *testing.T) {
 
 func TestBugLinkEvents(t *testing.T) {
 	b := bridgeFixture(t)
+	b.engine = bug.New(b.ctx, b.db, b.currentConfig, nil, &linkedWork{state: "running"})
 	addCard(t, b, store.BugCard{ID: "bug"})
 	listener := httptest.NewServer(b.Handler())
 	defer listener.Close()
@@ -152,5 +161,102 @@ func TestBugLinkEvents(t *testing.T) {
 		if got := readSnapshot(t, reader); len(got.Cards) != 1 || !reflect.DeepEqual(got.Cards[0], card) {
 			t.Fatalf("snapshot after %s = %+v", tc.path, got)
 		}
+	}
+}
+
+type linkedWork struct {
+	testWorkItems
+	state string
+}
+
+func (w *linkedWork) Status(_ context.Context, _, id string) (jtaocli.WorkStatus, error) {
+	if w.state == "" {
+		return jtaocli.WorkStatus{}, errors.New("offline")
+	}
+	return jtaocli.WorkStatus{WorkItem: jtaocli.WorkItem{ID: id, Status: w.state}, DoneGate: &jtaocli.DoneGate{OK: true}}, nil
+}
+
+type unavailableProgress struct {
+	bug.MeegleProgress
+	calls int
+}
+
+func (p *unavailableProgress) TransitionInProgress(context.Context, *gateway.HumanApprovalToken, meegle.WorkItemRef) (bool, error) {
+	p.calls++
+	return false, errors.New("offline")
+}
+
+func TestLinkWorkItemReconcilesSolo(t *testing.T) {
+	ctx := t.Context()
+	b := bridgeFixture(t)
+	work := &linkedWork{state: "active"}
+	b.engine = bug.New(b.ctx, b.db, b.currentConfig, nil, work)
+	progress := &unavailableProgress{}
+	b.engine.Meegle = progress
+	addCard(t, b, store.BugCard{ID: "bug", MeegleProjectKey: "frontend", MeegleWorkItemID: "42"})
+	req := LinkWorkItemRequest{WorkItemLinkKey: WorkItemLinkKey{BugID: "bug", WorkspacePath: "/repo", WorkItemID: "wi"}}
+	for range 2 {
+		got, err := b.LinkWorkItem(ctx, req)
+		if err != nil || got.ColumnStatus != store.ColumnFixing || len(got.LinkedWorkItems) != 1 || progress.calls != 1 {
+			t.Fatalf("link = %+v, err = %v, sync calls = %d", got, err, progress.calls)
+		}
+	}
+	work.state = jtaocli.WorkDone
+	if changed, err := b.engine.ReconcileOnce(ctx); err != nil || !changed {
+		t.Fatalf("reconcile = %v, %v", changed, err)
+	}
+	card, err := b.db.GetBugCard(ctx, "bug")
+	if err != nil || card.ColumnStatus != store.ColumnPendingVerify || card.VerifyGuide == "" {
+		t.Fatalf("reconciled card = %+v, %v", card, err)
+	}
+	addCard(t, b, store.BugCard{ID: "late"})
+	req.BugID = "late"
+	late, err := b.LinkWorkItem(ctx, req)
+	if err != nil || late.ColumnStatus != store.ColumnTriaging || len(late.LinkedWorkItems) != 1 || late.LinkedWorkItems[0].State != jtaocli.WorkDone {
+		t.Fatalf("late link = %+v, %v", late, err)
+	}
+}
+
+func TestLinkWorkItemColumns(t *testing.T) {
+	b := bridgeFixture(t)
+	work := &linkedWork{}
+	b.engine = bug.New(b.ctx, b.db, b.currentConfig, nil, work)
+	for _, tc := range []struct {
+		name       string
+		from, want store.ColumnStatus
+		state      string
+	}{
+		{"needs human", store.ColumnNeedsHuman, store.ColumnFixing, "running"},
+		{"fixing", store.ColumnFixing, store.ColumnFixing, "active"},
+		{"pending", store.ColumnPendingVerify, store.ColumnPendingVerify, "active"},
+		{"resolved", store.ColumnResolved, store.ColumnResolved, "active"},
+		{"assist", store.ColumnTriaging, store.ColumnTriaging, "active"},
+		{"done", store.ColumnTriaging, store.ColumnTriaging, "done"},
+		{"completed", store.ColumnNeedsHuman, store.ColumnNeedsHuman, "completed"},
+		{"cancelled", store.ColumnTriaging, store.ColumnTriaging, "cancelled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assist := tc.name == "assist"
+			addCard(t, b, store.BugCard{ID: tc.name, ColumnStatus: tc.from, AssistOnly: assist})
+			req := LinkWorkItemRequest{WorkItemLinkKey: WorkItemLinkKey{BugID: tc.name, WorkspacePath: "/repo", WorkItemID: "wi"}, State: tc.state}
+			got, err := b.LinkWorkItem(t.Context(), req)
+			if assist {
+				if !errors.Is(err, bug.ErrInvalidTransition) {
+					t.Fatalf("assist link error = %v", err)
+				}
+			} else if err != nil || got.ColumnStatus != tc.want || len(got.LinkedWorkItems) != 1 {
+				t.Fatalf("link = %+v, %v", got, err)
+			}
+			if tc.state == "done" {
+				req.State = ""
+				if _, err := b.LinkWorkItem(t.Context(), req); err != nil {
+					t.Fatal(err)
+				}
+			}
+			card, err := b.db.GetBugCard(t.Context(), tc.name)
+			if err != nil || card.ColumnStatus != tc.want {
+				t.Fatalf("stored card = %+v, %v", card, err)
+			}
+		})
 	}
 }

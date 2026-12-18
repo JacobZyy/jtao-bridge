@@ -25,6 +25,37 @@ type DispatchRequest struct {
 	DeliveryMode      config.DeliveryMode `json:"deliveryMode,omitempty"`
 }
 
+// LinkWorkItem adopts an existing Solo item without launching another worker.
+func (e *Engine) LinkWorkItem(ctx context.Context, link store.BugWorkItemLink) (store.BugCard, error) {
+	unlock := e.lockCard(link.BugID)
+	defer unlock()
+	card, err := e.db.GetBugCard(ctx, link.BugID)
+	if err != nil {
+		return card, err
+	}
+	if card.AssistOnly {
+		return card, mutableCard(card)
+	}
+	// The CLI supplies only the ID. Keep the link even if jtao is unavailable.
+	link.State = strings.TrimSpace(link.State)
+	if link.State == "" && (card.ColumnStatus == store.ColumnTriaging || card.ColumnStatus == store.ColumnNeedsHuman) {
+		queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		status, err := e.work.Status(queryCtx, link.WorkspacePath, link.WorkItemID)
+		cancel()
+		if err == nil {
+			link.State = status.WorkItem.Status
+		}
+	}
+	started, err := e.db.LinkBugFix(ctx, link)
+	if err != nil {
+		return card, err
+	}
+	if started {
+		e.syncInProgress(ctx, card)
+	}
+	return e.db.GetBugCard(ctx, card.ID)
+}
+
 func (e *Engine) DispatchFix(ctx context.Context, req DispatchRequest) (store.BugCard, error) {
 	unlock := e.lockCard(req.BugID)
 	defer unlock()

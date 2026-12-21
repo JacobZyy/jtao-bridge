@@ -310,7 +310,9 @@ func (e *Engine) reconcileMissingBugs(ctx context.Context, source MeegleBugs, sc
 			snapshot.StatusKey, snapshot.StatusName, err = status.GetBugStatus(readCtx, ref)
 		}
 		cancel()
-		if err == nil {
+		if meegle.IsWorkItemNotFound(err) {
+			err = e.resolveMissingWorkItem(ctx, card.ID, summary)
+		} else if err == nil {
 			mapped := attributeStory(e.currentConfig().Projects, &card, snapshot.LinkedStoryID, snapshot.LinkedStoryName)
 			if scope.includes(card, mapped) {
 				err = e.applyMissingSnapshot(ctx, scope, projects, card, snapshot, summary)
@@ -321,6 +323,18 @@ func (e *Engine) reconcileMissingBugs(ctx context.Context, source MeegleBugs, sc
 		}
 	}
 	return errors.Join(failures...)
+}
+
+func (e *Engine) resolveMissingWorkItem(ctx context.Context, id string, summary *SyncSummary) error {
+	unlock := e.lockCard(id)
+	defer unlock()
+	const reason = "飞书侧已删除或移走"
+	changed, err := e.db.MarkBugResolvedFromUpstream(ctx, id, reason)
+	if changed {
+		summary.Updated++
+		e.auditMeegle(ctx, id, "resolve_meegle_work_item_not_found", "system", reason)
+	}
+	return err
 }
 
 func (e *Engine) applyMissingSnapshot(ctx context.Context, scope syncScope, projects []config.BugProjectConfig, card store.BugCard, snapshot meegle.BugSnapshot, summary *SyncSummary) error {

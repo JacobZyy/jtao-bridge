@@ -288,3 +288,25 @@ func assertCommand(t *testing.T, binary string, args []string, resource, command
 		t.Fatalf("got params %s, want %s", args[len(want)], params)
 	}
 }
+
+func TestIsWorkItemNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		message string
+		want    bool
+	}{
+		{"error=WorkItemNotFound,message=work item 7217479043 was not found.,retriable=false", true},
+		{`{"code":"WorkItemNotFound","retryable": false}`, true},
+		{"work item 42 was not found. retryable=false", true},
+		{"WorkItemNotFound", false},
+		{"WorkItemNotFound retryable=true", false},
+		{"WorkItemNotFound retryable=false retriable=true", false},
+		{"auth token was not found, retriable=false", false},
+		{"HTTP 503 service unavailable", false},
+		{"429 rate limit retryable=true", false},
+		{"timeout", false},
+	} {
+		if got := IsWorkItemNotFound(errors.New(tc.message)); got != tc.want {
+			t.Errorf("IsWorkItemNotFound(%q) = %v, want %v", tc.message, got, tc.want)
+		}
+	}
+}

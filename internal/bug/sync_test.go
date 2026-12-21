@@ -622,3 +622,69 @@ func TestT3ThreadSyncAndHeadlessFallback(t *testing.T) {
 		t.Fatalf("expected one personal classification, got %d", calls)
 	}
 }
+
+func TestSyncMissingWorkItem(t *testing.T) {
+	for _, tc := range []struct {
+		name, message string
+		resolved      bool
+	}{
+		{"deleted", "meegle workitem get: exit status 1: error=WorkItemNotFound,message=work item 42 was not found.,retriable=false", true},
+		{"retryable", `{"code":"WorkItemNotFound","retryable":true}`, false},
+		{"timeout", "context deadline exceeded", false},
+		{"auth", "unauthorized, retriable=false", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			engine, cfg := engineFixture(t, false, nil, nil)
+			project := cfg.Projects[0]
+			for _, id := range []string{"42", "43"} {
+				if err := engine.db.CreateBugCard(ctx, store.BugCard{
+					ID: id, Title: id, SourceType: store.SourceMeegle, ColumnStatus: store.ColumnNeedsHuman,
+					MeegleProjectKey: project.MeegleProjectKey, MeegleWorkItemID: id,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reads := 0
+			source := &statusSource{status: func(_ context.Context, item meegle.WorkItemRef) (string, string, error) {
+				if item.WorkItemID == "43" {
+					return "RESOLVED", "", nil
+				}
+				reads++
+				return "", "", errors.New(tc.message)
+			}}
+			req := SyncRequest{ProjectID: project.ID}
+			summary, err := engine.SyncMeegle(ctx, req, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			other, err := engine.db.GetBugCard(ctx, "43")
+			if err != nil || other.ColumnStatus != store.ColumnResolved {
+				t.Fatalf("other card = %+v, %v", other, err)
+			}
+			card, err := engine.db.GetBugCard(ctx, "42")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.resolved {
+				if card.ColumnStatus != store.ColumnNeedsHuman || summary.Updated != 1 ||
+					len(summary.Errors) != 1 || !strings.Contains(summary.Errors[0].Error, tc.message) {
+					t.Fatalf("card = %+v, sync = %+v", card, summary)
+				}
+				return
+			}
+			if card.ColumnStatus != store.ColumnResolved || card.ExternalSyncStatus != store.SyncSynced ||
+				card.ResolutionReasonFinal != "飞书侧已删除或移走" || summary.Updated != 2 || len(summary.Errors) != 0 {
+				t.Fatalf("card = %+v, sync = %+v", card, summary)
+			}
+			log, err := engine.db.LatestAuditLog(ctx, "resolve_meegle_work_item_not_found")
+			if err != nil || log.BugID != card.ID || log.Details != card.ResolutionReasonFinal {
+				t.Fatalf("audit = %+v, %v", log, err)
+			}
+			summary, err = engine.SyncMeegle(ctx, req, source)
+			if err != nil || reads != 1 || summary.Updated != 0 || len(summary.Errors) != 0 {
+				t.Fatalf("second sync = %+v, %v, reads = %d", summary, err, reads)
+			}
+		})
+	}
+}

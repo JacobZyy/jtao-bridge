@@ -13,6 +13,26 @@ import (
 	"strings"
 )
 
+var (
+	missingWorkItem = regexp.MustCompile(`(?i)\b(WorkItemNotFound|work item [0-9]+ was not found)\b`)
+	retryFlag       = regexp.MustCompile(`(?i)\bretr[iy]able\b"?\s*[:=]\s*"?(true|false)\b`)
+)
+
+// IsWorkItemNotFound requires an explicit non-retryable response from workitem get.
+// CLI stderr uses retriable=false while JSON envelopes can use "retryable": false.
+func IsWorkItemNotFound(err error) bool {
+	if err == nil || !missingWorkItem.MatchString(err.Error()) {
+		return false
+	}
+	flags := retryFlag.FindAllStringSubmatch(err.Error(), -1)
+	for _, flag := range flags {
+		if strings.EqualFold(flag[1], "true") {
+			return false
+		}
+	}
+	return len(flags) > 0
+}
+
 type Bug struct {
 	CurrentStatusOperators []UserInfo
 	ID                     string

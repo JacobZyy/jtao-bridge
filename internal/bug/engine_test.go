@@ -3,7 +3,6 @@ package bug
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -91,14 +90,7 @@ func groupMessage(id, text string) gateway.InboundEvent {
 }
 
 func TestGatewaySpecialistIgnoresChatterAndDeduplicatesBugs(t *testing.T) {
-	calls := 0
-	engine, cfg := engineFixture(t, false, classifyFunc(func(_ context.Context, project config.BugProjectConfig, report boundary.Report) boundary.Result {
-		calls++
-		if project.ID != "web" || report.Title != "Checkout button is broken" || !strings.Contains(report.Description, "Step 1") {
-			t.Fatalf("unexpected triage: %+v / %+v", project, report)
-		}
-		return frontendFinding()
-	}), nil)
+	engine, cfg := engineFixture(t, true, nil, nil)
 	ingress := gateway.New(cfg, engine.db, engine.HandleInbound)
 	for _, event := range []gateway.InboundEvent{
 		groupMessage("om_hello", "@Owner Thanks for the update"),
@@ -111,9 +103,7 @@ func TestGatewaySpecialistIgnoresChatterAndDeduplicatesBugs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if calls != 1 {
-		t.Fatalf("triage calls = %d", calls)
-	}
+
 	for id, want := range map[string]string{"om_hello": "ignored", "om_question": "ignored", "om_command": "ignored", "om_bug": "handled"} {
 		event, err := engine.db.GetBotEvent(t.Context(), gateway.ChannelLarkIM, id)
 		if err != nil || event.Status != want {
@@ -121,7 +111,7 @@ func TestGatewaySpecialistIgnoresChatterAndDeduplicatesBugs(t *testing.T) {
 		}
 	}
 	card := onlyCard(t, engine)
-	if card.ColumnStatus != store.ColumnTriaging || card.BoundaryVerdict != store.BoundaryFrontendLocal ||
+	if card.ColumnStatus != store.ColumnTriaging || card.BoundaryVerdict != store.BoundaryUnknown || card.Title != "Checkout button is broken" || !strings.Contains(card.Description, "Step 1") ||
 		card.SourceMessageID != "om_bug" || card.Reporter != "ou_reporter" || card.WorkspaceRoot != cfg.Projects[0].WorkspaceRoot {
 		t.Fatalf("created card: %+v", card)
 	}
@@ -171,212 +161,18 @@ func TestInboundReports(t *testing.T) {
 	}
 }
 
-func TestTriageRoutesBackendAndUncertaintyWithoutDispatch(t *testing.T) {
-	cases := []struct {
-		result boundary.Result
-		column store.ColumnStatus
-	}{
-		{boundary.Result{
-			Verdict: store.BoundaryOutOfScopeBackend, Reason: "API request is compliant", Summary: "HTTP 502 from the items service",
-			EvidenceRefs: []string{"file:src/api/items.ts:19"}, HandoffDraft: "Compare the failing upstream response.",
-		}, store.ColumnOutOfScope},
-		{boundary.Result{
-			Verdict: store.BoundaryNeedsHuman, Reason: "Contract is ambiguous", Summary: "Need the schema",
-			DecisionQuestions: []string{"Which schema applies to the failing request?"},
-		}, store.ColumnNeedsHuman},
-	}
-	for _, tc := range cases {
-		t.Run(string(tc.column), func(t *testing.T) {
-			engine, _ := engineFixture(t, true, classifyFunc(func(_ context.Context, _ config.BugProjectConfig, report boundary.Report) boundary.Result {
-				if report.ExtraContext != "" && report.ExtraContext != "Fresh trace" {
-					t.Fatalf("extra context = %q", report.ExtraContext)
-				}
-				return tc.result
-			}), nil)
-			if handled, err := engine.HandleInbound(t.Context(), groupMessage("om_bug", "Bug: checkout returns HTTP 502")); !handled || err != nil {
-				t.Fatalf("handle inbound = %t, %v", handled, err)
-			}
-			card := onlyCard(t, engine)
-			card, err := engine.Triage(t.Context(), TriageRequest{BugID: card.ID, ExtraContext: "Fresh trace"})
-			if err != nil || card.ColumnStatus != tc.column || card.BoundaryVerdict != tc.result.Verdict ||
-				card.HandoffDraft != tc.result.HandoffDraft || !slices.Equal(card.DecisionQuestions, tc.result.DecisionQuestions) {
-				t.Fatalf("triage = %+v (%v)", card, err)
-			}
-			if _, err := engine.DispatchFix(t.Context(), DispatchRequest{BugID: card.ID}); !errors.Is(err, ErrUnsafeDispatch) {
-				t.Fatalf("unsafe dispatch = %v", err)
-			}
-		})
-	}
-}
-
-func TestTriagePersistsOnlyMappedReposAndReplacesStaleMatches(t *testing.T) {
-	result := boundary.Result{
-		Verdict: store.BoundaryOutOfScopeBackend, Reason: "Valid request", Summary: "Unexpected data",
-		EvidenceRefs: []string{"file:client.ts:1"}, HandoffDraft: "Inspect the returned data",
-	}
-	engine, cfg := engineFixture(t, true, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
-		return result
-	}), nil)
-	ui := boundary.CanonicalWorkspace(t.TempDir())
-	api := boundary.CanonicalWorkspace(t.TempDir())
-	cfg.Projects[0].BoundRepos = []config.BoundRepo{
-		{Name: "detail", WorkspaceRoot: ui, Branch: "feature/ui", RepoRole: config.RepoRoleFullstack},
-		{Name: "data", WorkspaceRoot: api, Branch: "stable", RepoRole: config.RepoRoleBackend},
-	}
-	result.TargetWorkspaceRoot = ui
-	result.MatchedRepos = []store.BugMatchedRepo{
-		{Name: "invented", WorkspaceRoot: api, Branch: "wrong", RepoRole: config.RepoRoleFrontend, Reason: "Response schema"},
-		{WorkspaceRoot: ui, Reason: "Sends the request"},
-		{WorkspaceRoot: t.TempDir(), Reason: "Unbound"},
-	}
-	card := addCard(t, engine, cfg, store.ColumnTriaging)
-	triage := func() store.BugCard {
-		t.Helper()
-		got, err := engine.Triage(t.Context(), TriageRequest{BugID: card.ID})
-		if err != nil {
-			t.Fatal(err)
-		}
-		stored := onlyCard(t, engine)
-		if got.WorkspaceRoot != stored.WorkspaceRoot || !slices.Equal(got.MatchedRepos, stored.MatchedRepos) {
-			t.Fatalf("triage result differs from persisted card: %+v, %+v", got, stored)
-		}
-		return stored
-	}
-	want := []store.BugMatchedRepo{
-		{Name: "detail", WorkspaceRoot: ui, Branch: "feature/ui", RepoRole: config.RepoRoleFullstack, Reason: "Sends the request"},
-		{Name: "data", WorkspaceRoot: api, Branch: "stable", RepoRole: config.RepoRoleBackend, Reason: "Response schema"},
-	}
-	if got := triage(); got.ColumnStatus != store.ColumnOutOfScope || got.WorkspaceRoot != ui || !slices.Equal(got.MatchedRepos, want) {
-		t.Fatalf("stored handoff: %+v", got)
-	}
-	result = boundary.Result{Verdict: store.BoundaryNeedsHuman, DecisionQuestions: []string{"Which screen?"}}
-	if got := triage(); got.ColumnStatus != store.ColumnNeedsHuman || got.MatchedRepos == nil || len(got.MatchedRepos) != 0 {
-		t.Fatalf("stale matches survived re-triage: %+v", got)
-	}
-}
-
-func TestMeegleTriageDownloadsImagesAndPersistsMatchedRepo(t *testing.T) {
-	const description = `Open the panel
-![before](https://img.test/before.jpg)
-<img src="https://img.test/fail.png">
-![after](https://img.test/after.png?sig=secret)
-![duplicate](https://img.test/before.jpg)
-![detail](https://img.test/detail.webp)
-![overflow](https://img.test/extra.png)`
-	cache := t.TempDir()
-	mobile, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	target := mobile
-	var reports []boundary.Report
-	engine, cfg := engineFixture(t, false, classifyFunc(func(_ context.Context, project config.BugProjectConfig, report boundary.Report) boundary.Result {
-		if project.ID != "web" || len(project.BoundRepos) != 1 || project.BoundRepos[0].WorkspaceRoot != mobile {
-			t.Fatalf("lost project mapping: %+v", project)
-		}
-		reports = append(reports, report)
-		result := frontendFinding()
-		result.TargetWorkspaceRoot = target
-		return result
-	}), nil)
-	project := &cfg.Projects[0]
-	project.BoundRepos = []config.BoundRepo{{Name: "mobile", WorkspaceRoot: mobile, Branch: "preview"}}
-	engine.CacheDir = cache
-	var downloads []string
-	engine.Downloader = downloadFunc(func(key, id, url, dest string) error {
-		if key != project.MeegleProjectKey || id != "42" {
-			t.Fatalf("attachment requested for %q/%q", key, id)
-		}
-		downloads = append(downloads, url)
-		if strings.Contains(url, "fail.png") {
-			return errors.New("attachment unavailable")
-		}
-		return os.WriteFile(dest, []byte("screenshot"), 0o600)
-	})
-	source := &syncSource{items: map[string][]meegle.Bug{project.MeegleProjectKey: {
-		{ID: "42", Title: "[mobile] Panel broken", Description: description},
-	}}}
-	summary, err := engine.SyncMeegle(t.Context(), SyncRequest{}, source)
-	if err != nil || summary.Created != 1 || len(reports) != 1 {
-		t.Fatalf("initial sync = %+v, %v, reports = %d", summary, err, len(reports))
-	}
+func recordFrontend(t *testing.T, engine *Engine) {
+	t.Helper()
 	card := onlyCard(t, engine)
-	wantMatch := store.BugMatchedRepo{Name: "mobile", WorkspaceRoot: mobile, Branch: "preview", RepoRole: project.RepoRole, Reason: frontendFinding().Reason}
-	if card.WorkspaceRoot != mobile || card.Description != description || card.BoundaryVerdict != store.BoundaryFrontendLocal ||
-		!slices.Equal(card.MatchedRepos, []store.BugMatchedRepo{wantMatch}) {
-		t.Fatalf("stored card = %+v", card)
+	if card.ColumnStatus != store.ColumnTriaging || card.BoundaryVerdict != store.BoundaryUnknown {
+		t.Fatalf("expected queued report: %+v", card)
 	}
-	wantDownloads := []string{"https://img.test/before.jpg", "https://img.test/fail.png", "https://img.test/after.png?sig=secret", "https://img.test/detail.webp"}
-	dir := filepath.Join(cache, "triage-images", card.ID)
-	wantPaths := []string{filepath.Join(dir, "img-0.jpg"), filepath.Join(dir, "img-2.png"), filepath.Join(dir, "img-3.webp")}
-	if !slices.Equal(downloads, wantDownloads) || !slices.Equal(reports[0].ImagePaths, wantPaths) ||
-		reports[0].Description != "Open the panel" || reports[0].Title != card.Title {
-		t.Fatalf("downloads = %q, report = %+v", downloads, reports[0])
-	}
-	for _, path := range wantPaths {
-		if data, err := os.ReadFile(path); err != nil || string(data) != "screenshot" {
-			t.Fatalf("cached attachment %q = %q, %v", path, data, err)
-		}
-	}
-
-	card.ColumnStatus, card.VerifyGuide, card.ResolutionReasonDraft = store.ColumnPendingVerify, "Open the panel", "Fixed selection"
-	if err := engine.db.UpdateBugCard(t.Context(), card); err != nil {
+	if _, err := engine.RecordTriageResult(t.Context(), RecordTriageResultRequest{BugID: card.ID, BoundaryVerdict: store.BoundaryFrontendLocal, EvidenceRefs: frontendFinding().EvidenceRefs}); err != nil {
 		t.Fatal(err)
 	}
-	downloads = nil
-	got, err := engine.Triage(t.Context(), TriageRequest{BugID: card.ID, ExtraContext: "New steps"})
-	if err != nil || got.WorkspaceRoot != mobile || got.ColumnStatus != card.ColumnStatus ||
-		got.VerifyGuide != card.VerifyGuide || got.ResolutionReasonDraft != card.ResolutionReasonDraft ||
-		len(reports) != 2 || reports[1].ExtraContext != "New steps" || !slices.Equal(reports[1].ImagePaths, wantPaths) ||
-		!slices.Equal(downloads, []string{wantDownloads[1]}) {
-		t.Fatalf("repeat triage = %+v, %v, reports = %+v, downloads = %q", got, err, reports, downloads)
-	}
-	target = project.WorkspaceRoot
-	got, err = engine.Triage(t.Context(), TriageRequest{BugID: card.ID})
-	if err != nil || got.WorkspaceRoot != target || got.ColumnStatus != store.ColumnTriaging ||
-		len(got.MatchedRepos) != 1 || got.MatchedRepos[0].WorkspaceRoot != boundary.CanonicalWorkspace(target) ||
-		got.VerifyGuide != "" || got.ResolutionReasonDraft != "" {
-		t.Fatalf("verification state carried over to a different repo: %+v, %v", got, err)
-	}
 }
 
-func TestTriageContinuesWithoutUsableImages(t *testing.T) {
-	for _, tc := range []struct {
-		name, item string
-		configured bool
-	}{
-		{"unlinked", "", true}, {"no downloader", "42", false}, {"download failed", "42", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			engine, cfg := engineFixture(t, false, classifyFunc(func(_ context.Context, _ config.BugProjectConfig, report boundary.Report) boundary.Result {
-				if len(report.ImagePaths) != 0 || !strings.Contains(report.Description, "Open panel") {
-					t.Fatalf("expected text-only report: %+v", report)
-				}
-				return frontendFinding()
-			}), nil)
-			card := addCard(t, engine, cfg, store.ColumnTriaging)
-			card.MeegleWorkItemID = tc.item
-			card.Description = "Open panel ![shot](https://img.test/image.png)"
-			if err := engine.db.UpdateBugCard(t.Context(), card); err != nil {
-				t.Fatal(err)
-			}
-			called := false
-			engine.CacheDir = t.TempDir()
-			if tc.configured {
-				engine.Downloader = downloadFunc(func(_, _, _, _ string) error {
-					called = true
-					return errors.New("unavailable")
-				})
-			}
-			got, err := engine.Triage(t.Context(), TriageRequest{BugID: card.ID})
-			if err != nil || got.BoundaryVerdict != store.BoundaryFrontendLocal || called != (tc.configured && tc.item != "") {
-				t.Fatalf("triage = %+v, %v, download attempted = %t", got, err, called)
-			}
-		})
-	}
-}
-
-func TestAutoDispatchAndReconcileVerifiedWorkItem(t *testing.T) {
+func TestDispatchAndReconcileVerifiedWorkItem(t *testing.T) {
 	started := make(chan error, 1)
 	finish := make(chan struct{})
 	state := "executing"
@@ -414,11 +210,13 @@ func TestAutoDispatchAndReconcileVerifiedWorkItem(t *testing.T) {
 			return status, nil
 		},
 	}
-	engine, _ = engineFixture(t, true, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
-		return frontendFinding()
-	}), worker)
+	engine, _ = engineFixture(t, true, nil, worker)
 	if handled, err := engine.HandleInbound(t.Context(), groupMessage("om_bug", "The selector is broken")); !handled || err != nil {
 		t.Fatalf("handle inbound = %t, %v", handled, err)
+	}
+	recordFrontend(t, engine)
+	if _, err := engine.DispatchFix(t.Context(), DispatchRequest{BugID: onlyCard(t, engine).ID}); err != nil {
+		t.Fatal(err)
 	}
 	select {
 	case err := <-started:
@@ -454,7 +252,7 @@ func TestAutoDispatchAndReconcileVerifiedWorkItem(t *testing.T) {
 		t.Fatalf("repeat reconciliation = %t, %v", changed, err)
 	}
 	triaged, err := engine.Triage(t.Context(), TriageRequest{BugID: card.ID})
-	if err != nil || triaged.ColumnStatus != store.ColumnPendingVerify || triaged.VerifyGuide != card.VerifyGuide ||
+	if err != nil || triaged.ColumnStatus != store.ColumnTriaging || triaged.BoundaryVerdict != store.BoundaryUnknown || triaged.VerifyGuide != card.VerifyGuide ||
 		triaged.ResolutionReasonDraft != card.ResolutionReasonDraft {
 		t.Fatalf("re-triaging a verified fix = %+v (%v)", triaged, err)
 	}

@@ -12,21 +12,10 @@ import (
 
 type TriageMode string
 
-const (
-	TriageModeT3Thread      TriageMode = "t3_thread"
-	TriageModeCodexHeadless TriageMode = "codex_headless"
-)
+const TriageModeT3Thread TriageMode = "t3_thread"
 
-func (cfg Config) EffectiveTriageMode() TriageMode {
-	switch mode := TriageMode(strings.TrimSpace(os.Getenv("JTAO_BRIDGE_TRIAGE_MODE"))); mode {
-	case TriageModeT3Thread, TriageModeCodexHeadless:
-		return mode
-	}
-	if cfg.TriageMode == TriageModeT3Thread {
-		return cfg.TriageMode
-	}
-	return TriageModeCodexHeadless
-}
+// The retired JTAO_BRIDGE_TRIAGE_MODE override no longer selects a runner.
+func (Config) EffectiveTriageMode() TriageMode { return TriageModeT3Thread }
 
 type ChannelMode string
 
@@ -105,6 +94,7 @@ type BoundRepo struct {
 
 func Default() Config {
 	return Config{
+		TriageMode:          TriageModeT3Thread,
 		ChannelMode:         ChannelModeLarkCLI,
 		AllowedChatIDs:      []string{},
 		Projects:            []BugProjectConfig{},
@@ -172,6 +162,9 @@ func decodeConfig(path string, data []byte) (Config, error) {
 	if cfg == nil {
 		return Config{}, fmt.Errorf("config %q must be a JSON object", path)
 	}
+	if cfg.TriageMode == "" || cfg.TriageMode == "codex_headless" {
+		cfg.TriageMode = TriageModeT3Thread
+	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, fmt.Errorf("validate config %q: %w", path, err)
 	}
@@ -235,7 +228,7 @@ func (cfg Config) Validate() error {
 		return errors.New("meeglePollIntervalMinutes must be between 0 and 1440")
 	}
 	switch cfg.TriageMode {
-	case "", TriageModeCodexHeadless, TriageModeT3Thread:
+	case "", TriageModeT3Thread:
 	default:
 		return fmt.Errorf("invalid triageMode %q", cfg.TriageMode)
 	}

@@ -73,11 +73,11 @@ func TestAssistOnlyDynamicScopeAndPromotion(t *testing.T) {
 		t.Fatal("unstable promotion")
 	}
 	got := onlyCard(t, engine)
-	if got.ID != first.ID || got.AssistOnly || got.ColumnStatus != store.ColumnFixing || triages != 1 || dispatches != 1 {
+	if got.ID != first.ID || got.AssistOnly || got.ColumnStatus != store.ColumnTriaging || triages != 0 || dispatches != 0 {
 		t.Fatalf("promotion %+v triages %d dispatches %d", got, triages, dispatches)
 	}
 	p.MeegleStoryID, p.MeegleStoryName = "", ""
-	if sync().Created != 1 || triages != 1 || dispatches != 1 {
+	if sync().Created != 1 || triages != 0 || dispatches != 0 {
 		t.Fatal("project scope did not include second story safely")
 	}
 	rows[1].StatusKey = "CLOSED"
@@ -89,7 +89,7 @@ func TestAssistOnlyDynamicScopeAndPromotion(t *testing.T) {
 		t.Fatalf("closed %+v %v", closed, err)
 	}
 	rows[1].StatusKey = "OPEN"
-	if sync().Updated != 1 || triages != 1 || dispatches != 1 {
+	if sync().Updated != 1 || triages != 0 || dispatches != 0 {
 		t.Fatal("reopened assistance was dispatched")
 	}
 }

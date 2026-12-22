@@ -35,20 +35,16 @@ func newBugCommand() *cobra.Command {
 		}),
 	}
 	sync.Flags().StringVar(&syncRequest.ProjectID, "project-id", "", "Sync one enabled project")
-	var extraContext string
 	triage := &cobra.Command{
-		Use: "triage BUG_ID", Short: "Re-run boundary classification", Args: cobra.ExactArgs(1),
+		Use: "triage BUG_ID", Short: "Queue the bug for T3 thread triage", Args: cobra.ExactArgs(1),
 		RunE: withBridge(func(cmd *cobra.Command, args []string, bridge *server.Bridge) error {
-			card, err := bridge.Triage(cmd.Context(), bug.TriageRequest{BugID: args[0], ExtraContext: extraContext})
+			card, err := bridge.Triage(cmd.Context(), bug.TriageRequest{BugID: args[0]})
 			if err != nil {
 				return err
 			}
-			// A Solo run launched by this one-shot command needs the process to stay alive.
-			defer bridge.WaitForRuns()
 			return printJSON(cmd, card)
 		}),
 	}
-	triage.Flags().StringVar(&extraContext, "extra-context", "", "Additional context for boundary classification")
 	group.AddCommand(sync, triage, newRecordTriageCommand(), newResolveCommand(), newShowCommand(), newLinkWorkItemCommand(), &cobra.Command{
 		Use: "list", Short: "List local bug cards", Args: cobra.NoArgs,
 		RunE: withBridge(func(cmd *cobra.Command, _ []string, bridge *server.Bridge) error {

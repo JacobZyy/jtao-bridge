@@ -1,6 +1,6 @@
 # jtao-bridge M1 Architecture & Wire Contract
 
-This document locks the shared process, HTTP/SSE, boundary-classifier, and security-gate contracts between `jtao-bridge` (Go) and `t3code` (TypeScript/React).
+This document locks the shared process, HTTP/SSE, thread triage, and security-gate contracts between `jtao-bridge` (Go) and `t3code` (TypeScript/React).
 
 ## 1. Process Contract
 
@@ -25,7 +25,8 @@ T3 Code's `JtaoBridgeRuntime` parses this line (matching the `jtao ui` pattern) 
   - `allowedChatIds` (`string[]`)
   - `channelMode` (`"lark_cli" | "sdk_ws"`)
   - `botEnabled` (`boolean`)
-  - `autoDispatchFix` (`boolean`)
+  - `triageMode` always resolves to `"t3_thread"`. The bridge accepts missing, empty and retired `"codex_headless"` values on startup. `JTAO_BRIDGE_TRIAGE_MODE` no longer changes the mode.
+  - `autoDispatchFix` remains a boolean configuration field. The bridge queues reports for thread triage without launching Solo.
   - `projects` (`BugProjectConfig[]`)
 - **SDK credentials** (`0600`) are stored in `~/.jtao-bridge/credentials.json` (overridable via `JTAO_BRIDGE_CREDENTIALS`). A complete `LARK_APP_ID` and `LARK_APP_SECRET` environment pair takes precedence for the SDK adapter and health reporting.
 - **Database**: `~/.jtao-bridge/bridge.db` (overridable via `JTAO_BRIDGE_DB`)
@@ -68,7 +69,9 @@ All endpoints live under `/api/...` on `jtao-bridge` (proxied by T3 Code under `
 
 `meegle.nextPollAt` is an RFC 3339 timestamp. It is omitted when polling is disabled. A manual sync refreshes the deadline immediately and the full interval starts again when a sync finishes. Changing the interval resets the deadline and publishes a new SSE snapshot.
 
-### `GET /api/bugs/overview`
+### `GET /api/bugs/overview` and `GET /api/bugs/snapshot`
+
+Both routes return the same snapshot. Config responses and snapshots always include `"triageMode": "t3_thread"` so the t3code `JtaoBugTriageReactor` can process queued personal cards.
 
 The `BugOverviewSnapshot` includes an optional `resolveFieldsByProject` map. Each key is a `meegleProjectKey` and each value is the cached array of field specs for `RESOLVED`. An empty array means the last lookup found no unfinished fields. A missing key means there is no usable cache entry.
 
@@ -78,6 +81,7 @@ Each card exposes `meegleStoryId`, `meegleStoryName` and the local mapping's `pr
 
 ```json
 {
+  "triageMode": "t3_thread",
   "generatedAt": "2026-12-10T14:00:00Z",
   "health": { "...": "..." },
   "counts": {
@@ -174,13 +178,13 @@ Valid enums:
 - `boundaryVerdict`: `"frontend_local" | "out_of_scope_backend" | "needs_human" | "unknown"`
 - `externalSyncStatus`: `"not_synced" | "syncing" | "synced" | "sync_failed"`
 
-### Read-only assistance cards (可协助)
+### Assistance cards (可协助)
 
 The overview, sync snapshot, SSE snapshot and detail card share these fields.
 
 - `assistOnly: boolean` defaults to false for existing databases. Render true cards in a separate 可协助 section **before** grouping the remaining cards by `columnStatus`. Ignore the stored workflow column for these cards. `counts.assistOnly` counts this section, `counts.total` includes it, and all six personal counts exclude it.
 - `currentOperatorNames: string[]` contains available display names from `current_status_operator` in upstream order. Render an empty array as unknown. Never infer ownership from names, reporter or role members.
-- Keep the detail view, `refresh=1`, cached images and upstream link available. Hide drag, triage, dispatch, resolution and thread/work-item link changes. The server rejects these writes with HTTP 400 even with automatic fixing enabled.
+- Keep the detail view, `refresh=1`, cached images and upstream link available. Users can link and unlink T3 threads. The server rejects moves, re-triage, dispatch, resolution and work-item link changes with HTTP 400. Recording findings preserves the assistance card’s column.
 - Replace the board on each snapshot and key cards by `id`. If any current operator matches the signed-in Meegle user by key or email, the same card enters personal triage once. A terminal assistance card disappears from the board and stays read-only in storage. A reopened issue reuses its ID.
 
 ### `GET /api/bugs/events`
@@ -195,13 +199,16 @@ Syncs one specified enabled project or all active projects and returns the summa
 
 Only `serve` starts a poller. The HTTP bridge, CLI, MCP and owner commands serialize imports for the same board using an empty SQLite lock file adjacent to the database (`<database>.sync.lock`). While polling is enabled, the service checks the lock file's modification time every 100 ms for resets from other processes. It also checks the shared sync audit when refreshing snapshots and before running a scheduled import.
 
-When Meegle marks an issue as resolved, closed or terminated, sync moves its existing local card to `resolved` and preserves any final resolution reason. Sync skips terminal issues without a local card and leaves ongoing resolutions alone. When the query omits an open card, for example after reassignment to QA, the bridge checks its status by work item ID. A failed query or incomplete page suppresses omission checks in that space until the next successful sync. The bridge skips spaces outside the current mappings.
+When Meegle marks an issue as resolved, closed or terminated, sync moves its existing local card to `resolved` and preserves any final resolution reason. Sync skips terminal issues without a local card and leaves ongoing resolutions alone. When the query omits an open card, for example after reassignment to QA, the bridge checks its status by work item ID. A non-retryable `WorkItemNotFound` from that lookup automatically resolves the local card. A missing row alone, a retryable error, an authentication failure or a timeout cannot establish resolution. A failed query or incomplete page suppresses omission checks in that space until the next successful sync. The bridge skips spaces outside the current mappings.
 
-For personal cards, when the query returns a previously resolved bug in an open state, sync clears its final resolution and triages it again. For open issues without a workspace, the bridge can resolve a linked story with `repoResolverCommand` and match repositories under `workspaceRoots` or the local jtao registry. It saves the workspace and target branch without authorizing any Feishu chats. New cards and unclassified cards in `triaging` receive read-only boundary checks; when `autoDispatchFix` is enabled, cards verified as `frontend_local` with concrete evidence in a mapped workspace automatically dispatch a `jtao` Solo fix.
+For personal cards, when the query returns a previously resolved bug in an open state, sync clears its final resolution and triages it again. For open issues without a workspace, the bridge can resolve a linked story with `repoResolverCommand` and match repositories under `workspaceRoots` or the local jtao registry. It saves the workspace and target branch without authorizing any Feishu chats. New and reopened personal cards enter `triaging` with an `unknown` verdict. Refreshes preserve completed thread findings.
 
 ### `POST /api/bugs/triage`
-Request: `{ "bugId": string, "extraContext"?: string }`
-Re-runs the 3-tier boundary classifier & triage for the card.
+Send `{"bugId":"..."}` to reset a mutable personal card to `triaging` and `unknown`. The CLI equivalent is `jtao-bridge bug triage BUG_ID`.
+
+### `POST /api/bugs/triage-result`
+
+The T3 thread records findings through `bug_record_triage` or this endpoint. Supply `bugId` and `boundaryVerdict`, with optional `triageSummary`, `boundaryReason`, `evidenceRefs`, `matchedRepos`, `handoffDraft`, `decisionQuestions` and `columnStatus`. The bridge stores `in_scope_frontend` as `frontend_local`. By default, `out_of_scope_backend` moves an open personal card to `out_of_scope` and other verdicts move it to `needs_human`. Resolved cards keep their column unless explicitly moved. Recording results starts no fix and writes nothing to Meegle.
 
 ### `POST /api/bugs/dispatch-fix`
 Request: `{ "bugId": string, "workspaceRoot"?: string, "objectiveOverride"?: string, "deliveryMode"?: string }`
@@ -223,6 +230,8 @@ Each card can reference multiple threads and work items. A thread or work item c
 | `/api/bugs/workitems/unlink` | `bugId`, `workspacePath`, `workItemId` | None |
 
 All fields are strings. Use the local card ID for `bugId`. The required fields identify a single association. Linking again updates only nonempty metadata and preserves the original creation time. Unlinking removes just that association. Each successful request returns the updated card and triggers an SSE refresh. Missing or blank required fields return HTTP 400. A missing card or an unlink request for a missing association returns HTTP 404.
+
+Linking an active Solo item moves an eligible personal card from `triaging` or `needs_human` to `fixing`. If `state` is omitted, the bridge attempts a status lookup. During reconciliation, `merge_pending` moves a fixing card to `needs_human` for integration review. The link retains the pending state.
 
 After creating a jtao work item, an agent can call the MCP tool `bug_link_workitem` with the same fields as the work item link route, or run the CLI once per work item.
 
@@ -301,21 +310,15 @@ Returns HTTP 200 with the latest registration status for this bridge process. Po
 
 The poll continues after the start request ends. On confirmation, the bridge saves the credentials, sets `channelMode` to `sdk_ws`, sets `ownerOpenId` to the authorizing user's Open ID, and enables the bot. The server then starts or restarts the SDK listener. The app secret is stored in the credentials file.
 
-## 4. 3-Tier Frontend/Backend Boundary Classifier (`internal/boundary`)
+## 4. Thread triage and dispatch verification
 
-1. **Workspace Ownership Manifest**: Uses project config (`repoRole`, `ownedPaths`, `apiClientPaths`, `meegleRoleHints`) to know what code this repository owns.
-2. **Deterministic Signal Extraction**: Scans bug text/attachments/logs for strong signals:
-   - Backend signals: HTTP 5xx/403/502, backend Java/Go/Python/SQL stack traces, DB/RPC errors, missing/changed backend enum or response schema.
-   - Frontend signals: CSS/layout/styling, DOM/browser JS TypeError, client component state/validation, wrong request parameter sent by frontend API client.
-3. **Read-Only Codex Code Verification**: Invokes `codex exec` in `read-only` sandbox against the mapped workspace with a strict JSON Schema.
-   - **Fail-safe iron rules**:
-     - Classify `frontend_local` (and auto-dispatch `jtao` Solo) ONLY when concrete local file root cause is verified and no backend API contract change is required.
-     - If local frontend code obeys the API contract and the fault lies in backend data, logic, or 5xx response → classify `out_of_scope_backend`, include exact local API call `file:line` + `handoffDraft` for backend transfer, and NEVER patch frontend as a workaround.
-     - If evidence is insufficient or cross-end contract is ambiguous → classify `needs_human` with 1–3 concise `decisionQuestions` so the user can inspect or launch a T3 Code thread from the card.
+`t3_thread` is the sole triage mode. The bridge queues inbound bug reports and Meegle imports in SQLite. The t3code reactor uses snapshots to find eligible cards and runs the investigation in a T3 thread. The bridge stores the returned findings and thread links.
+
+Explicit fix dispatch requires a mapped frontend workspace, a `frontend_local` verdict and evidence. When the request switches workspaces, the bridge uses `internal/boundary` to verify the new target independently. This dispatch safeguard can run read-only Codex verification scoped to the selected repository. Evidence from another checkout cannot authorize the switch.
 
 ## 5. Four Hard Security Gates (`internal/gateway`)
 
-1. **Allowlist + `@me` Gate** accepts direct messages only from `ownerOpenId`. The owner can use `/bind`, `/unbind`, `/sync` and `/status` in groups even when muted. With mute disabled, group reports require an allowlisted chat and a mention of the owner or a mention by the owner. Rejected events never reach the classifier.
+1. **Allowlist + `@me` Gate** accepts direct messages only from `ownerOpenId`. The owner can use `/bind`, `/unbind`, `/sync` and `/status` in groups even when muted. With mute disabled, group reports require an allowlisted chat and a mention of the owner or a mention by the owner. Rejected events never enter the triage queue.
 2. **Idempotent Deduplication Gate**: Unique index on `(channel, idempotency_key)` in `bot_events` prevents duplicate cards on reconnect.
 3. **Single-Purpose `bug_specialist` Lock**: No general chat fallback; non-bug chatter is silently recorded as `ignored` with zero reply.
 4. **Physical Outbound Write Guard** requires a `HumanApprovalToken` from `POST /api/bugs/resolve` or `jtao-bridge bug resolve --yes` for resolution writes and optional Feishu replies. Entering `fixing` grants a separate system token for one discovered `IN PROGRESS` transition and one fixed start comment on the exact linked item. Owner commands separately authorize one reply to the command message. Background imports make no external writes.

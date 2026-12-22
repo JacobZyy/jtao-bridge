@@ -90,7 +90,7 @@ func repoResolverFixture(t *testing.T, b *Bridge, repos ...resolver.ResolvedRepo
 	t.Helper()
 	dir := t.TempDir()
 	// Only run the absolute fixture executable. Do not read the user's workspace
-	// registry or launch a real Codex verifier during sync.
+	// registry during sync.
 	t.Setenv("HOME", dir)
 	t.Setenv("PATH", dir)
 	input, output := filepath.Join(dir, "input.json"), filepath.Join(dir, "output.json")
@@ -174,9 +174,9 @@ func TestSyncAutoBindsLinkedStoryAndReusesWorkspace(t *testing.T) {
 		t.Fatalf("cards = %+v, %v", cards, err)
 	}
 	for _, card := range cards {
-		if card.WorkspaceRoot != workspace || card.BoundaryVerdict != store.BoundaryNeedsHuman ||
+		if card.WorkspaceRoot != workspace || card.BoundaryVerdict != store.BoundaryUnknown ||
 			card.ProjectID != project.ID || card.MeegleStoryID != "42" || card.MeegleStoryName != "Checkout story" {
-			t.Errorf("unmapped or untriaged card = %+v", card)
+			t.Errorf("unmapped or unqueued card = %+v", card)
 		}
 	}
 }

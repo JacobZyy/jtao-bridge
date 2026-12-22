@@ -149,7 +149,7 @@ func (e *Engine) SyncMeegle(ctx context.Context, req SyncRequest, source MeegleB
 }
 
 func (s syncScope) queryProject(ctx context.Context, project config.BugProjectConfig, source MeegleBugs) ([]*meegle.Bug, error) {
-	// The query deadline must not cut short per-card workspace verification.
+	// The query deadline must not cut short per-card story binding.
 	queryCtx, cancel := context.WithTimeout(ctx, time.Minute)
 	// Legacy sources without an identity lookup and explicit archived syncs
 	// can only supply the upstream-filtered personal stream.
@@ -384,7 +384,7 @@ func (e *Engine) reconcileSnapshot(ctx context.Context, card store.BugCard, snap
 	return err
 }
 
-// The caller holds the card lock across reopening, refreshing and triage.
+// The caller holds the card lock across reopening, refreshing and story binding.
 func (e *Engine) importMeegleBug(ctx context.Context, project config.BugProjectConfig, item meegle.Bug, existing store.BugCard, assist bool, names []string) (bool, bool, error) {
 	card := store.BugCard{
 		AssistOnly: assist, CurrentOperatorNames: names, ID: existing.ID, SourceType: store.SourceMeegle,
@@ -412,9 +412,6 @@ func (e *Engine) importMeegleBug(ctx context.Context, project config.BugProjectC
 		if !unclassified && !retryUnmapped {
 			return false, updated, nil
 		}
-		if card.WorkspaceRoot != "" && card.WorkspaceRoot != project.WorkspaceRoot {
-			project, _ = mappedProject(e.currentConfig().Projects, card, card.WorkspaceRoot)
-		}
 	}
 
 	var bindErr error
@@ -427,24 +424,18 @@ func (e *Engine) importMeegleBug(ctx context.Context, project config.BugProjectC
 			setCardStory(&card, bound)
 		}
 	}
-	if retryUnmapped {
-		// A space-wide query alone cannot assign a story's workspace.
-		if project.MeegleStoryID == "" {
-			return false, updated, bindErr
-		}
-		if _, ok := boundary.MappedRepo(project, project.WorkspaceRoot); !ok {
-			// Auto-binding can supply story metadata without a local frontend checkout.
-			changed, err := e.db.UpdateBugStory(ctx, card)
-			return false, updated || changed, errors.Join(bindErr, err)
-		}
+	// A space-wide query alone cannot assign a story's workspace.
+	if retryUnmapped && project.MeegleStoryID == "" {
+		return false, updated, bindErr
 	}
-	cfg := e.currentConfig()
-	if cfg.EffectiveTriageMode() == config.TriageModeT3Thread {
-		// Upsert already queued new and promoted cards. Preserve completed thread findings on refresh.
-		changed, err := e.db.UpdateBugStory(ctx, card)
-		return created, updated || changed, errors.Join(bindErr, err)
+	changed, err := e.db.UpdateBugStory(ctx, card)
+	updated = updated || changed
+	if err != nil || card.WorkspaceRoot != "" || project.WorkspaceRoot == "" {
+		return created, updated, errors.Join(bindErr, err)
 	}
-	report := boundary.Report{Title: card.Title, Description: card.Description}
-	_, err = e.triage(ctx, card, project, report, cfg.AutoDispatchFix)
-	return created, updated || (!created && err == nil), errors.Join(bindErr, err)
+	if _, ok := boundary.MappedRepo(project, project.WorkspaceRoot); !ok {
+		return created, updated, bindErr
+	}
+	changed, err = e.db.BindMissingBugWorkspace(ctx, card.ID, project.WorkspaceRoot)
+	return created, updated || changed, errors.Join(bindErr, err)
 }

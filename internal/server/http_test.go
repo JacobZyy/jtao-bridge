@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/JacobZyy/jtao-bridge/internal/boundary"
 	"github.com/JacobZyy/jtao-bridge/internal/bug"
 	"github.com/JacobZyy/jtao-bridge/internal/channel/larkcli"
 	"github.com/JacobZyy/jtao-bridge/internal/channel/meegle"
@@ -210,7 +209,7 @@ func TestSyncImportsAndRefreshesMeegleBugs(t *testing.T) {
 	}))
 	post(t, b, "/api/bugs/sync", `{"projectId":"missing"}`, http.StatusNotFound)
 	result := responseAs[SyncResult](t, post(t, b, "/api/bugs/sync", `{"projectId":"web"}`, http.StatusOK))
-	if queryCount != 2 || result.Summary.Created != 51 || result.Snapshot.Counts.NeedsHuman != 51 || result.Snapshot.Health.Meegle.LastSyncAt == "" {
+	if queryCount != 2 || result.Summary.Created != 51 || result.Snapshot.Counts.Triaging != 51 || result.Snapshot.Health.Meegle.LastSyncAt == "" {
 		t.Fatalf("sync summary = %+v, counts = %+v, health = %+v", result.Summary, result.Snapshot.Counts, result.Snapshot.Health)
 	}
 	card, err := b.db.GetBugCardByMeegleWorkItem(t.Context(), "frontend", "9007199254740993")
@@ -232,12 +231,6 @@ func TestSyncImportsAndRefreshesMeegleBugs(t *testing.T) {
 	if err != nil || updated.Title != "Updated button layout" || updated.VerifyGuide != card.VerifyGuide {
 		t.Fatalf("refreshed card = %+v, err = %v", updated, err)
 	}
-}
-
-type testClassifier func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result
-
-func (classify testClassifier) Classify(ctx context.Context, project config.BugProjectConfig, report boundary.Report) boundary.Result {
-	return classify(ctx, project, report)
 }
 
 type testWorkItems struct {
@@ -265,18 +258,13 @@ func TestTriageDispatchAndMove(t *testing.T) {
 	project := b.currentConfig().Projects[0]
 	addCard(t, b, store.BugCard{ID: "bug1", WorkspaceRoot: project.WorkspaceRoot})
 	work := &testWorkItems{started: make(chan string, 1)}
-	b.engine = bug.New(b.ctx, b.db, b.currentConfig, testClassifier(func(_ context.Context, project config.BugProjectConfig, report boundary.Report) boundary.Result {
-		if project.ID != "web" || report.ExtraContext != "Narrow viewport" {
-			t.Errorf("triage did not receive inputs: %+v %+v", project, report)
-		}
-		return boundary.Result{Verdict: store.BoundaryFrontendLocal, EvidenceRefs: []string{"file:src/Button.tsx:12"}}
-	}), work)
+	b.engine = bug.New(b.ctx, b.db, b.currentConfig, nil, work)
 	post(t, b, "/api/bugs/dispatch-fix", `{"bugId":"bug1"}`, http.StatusBadRequest)
 	post(t, b, "/api/bugs/move", `{"bugId":"bug1","targetColumn":"resolved"}`, http.StatusBadRequest)
 	post(t, b, "/api/bugs/move", `{"bugId":"absent","targetColumn":"triaging"}`, http.StatusNotFound)
 	post(t, b, "/api/bugs/move", `{"bugId":"bug1","targetColumn":"needs_human","note":"Review alignment"}`, http.StatusOK)
-	card := responseAs[store.BugCardWithLinks](t, post(t, b, "/api/bugs/triage", `{"bugId":"bug1","extraContext":"Narrow viewport"}`, http.StatusOK))
-	if card.ColumnStatus != store.ColumnTriaging || card.BoundaryVerdict != store.BoundaryFrontendLocal {
+	card := responseAs[store.BugCardWithLinks](t, post(t, b, "/api/bugs/triage-result", `{"bugId":"bug1","boundaryVerdict":"frontend_local","evidenceRefs":["file:src/Button.tsx:12"]}`, http.StatusOK))
+	if card.ColumnStatus != store.ColumnNeedsHuman || card.BoundaryVerdict != store.BoundaryFrontendLocal {
 		t.Fatalf("triaged card = %+v", card)
 	}
 	card = responseAs[store.BugCardWithLinks](t, post(t, b, "/api/bugs/dispatch-fix", `{"bugId":"bug1","objectiveOverride":"Preserve the button size","deliveryMode":"local_only"}`, http.StatusOK))
@@ -682,23 +670,17 @@ func TestThreadTriageHTTP(t *testing.T) {
 	t.Setenv("JTAO_BRIDGE_TRIAGE_MODE", "")
 	b := bridgeFixture(t)
 	post(t, b, "/api/bugs/config", `{"triageMode":"bad"}`, 400)
-	cfg := responseAs[config.Config](t, post(t, b, "/api/bugs/config", `{"triageMode":"t3_thread","autoDispatchFix":true}`, 200))
+	cfg := responseAs[config.Config](t, post(t, b, "/api/bugs/config", `{"autoDispatchFix":true}`, 200))
 	if cfg.TriageMode != "t3_thread" {
 		t.Fatal(cfg.TriageMode)
 	}
-	for _, route := range []string{"/api/bugs/config", "/api/bugs/overview"} {
+	for _, route := range []string{"/api/bugs/config", "/api/bugs/overview", "/api/bugs/snapshot"} {
 		got := responseAs[map[string]any](t, request(t, b, "GET", route, "", 200))
 		if got["triageMode"] != "t3_thread" {
 			t.Fatalf("%s: %v", route, got)
 		}
 	}
 	addCard(t, b, store.BugCard{ID: "one", WorkspaceRoot: cfg.Projects[0].WorkspaceRoot, ColumnStatus: store.ColumnNeedsHuman, BoundaryVerdict: store.BoundaryNeedsHuman})
-	calls := 0
-	work := &testWorkItems{started: make(chan string, 1)}
-	b.engine = bug.New(b.ctx, b.db, b.currentConfig, testClassifier(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
-		calls++
-		return boundary.Result{Verdict: store.BoundaryFrontendLocal, EvidenceRefs: []string{"file:src/Button.tsx:12"}}
-	}), work)
 	update := func(route, body string) store.BugCardWithLinks {
 		t.Helper()
 		before := b.changes()
@@ -711,17 +693,13 @@ func TestThreadTriageHTTP(t *testing.T) {
 		return card
 	}
 	got := update("triage", `{"bugId":"one"}`)
-	if calls != 0 || got.ColumnStatus != "triaging" || got.BoundaryVerdict != "unknown" {
-		t.Fatalf("%+v calls=%d", got, calls)
-	}
-	got = update("triage", `{"bugId":"one","forceHeadless":true}`)
-	if calls != 1 || work.create.ID != "" || got.BoundaryVerdict != "frontend_local" || len(got.LinkedWorkItems) != 0 {
-		t.Fatalf("%+v calls=%d", got, calls)
+	if got.ColumnStatus != "triaging" || got.BoundaryVerdict != "unknown" {
+		t.Fatalf("%+v", got)
 	}
 	post(t, b, "/api/bugs/triage-result", `{"bugId":"one","boundaryVerdict":"bad"}`, 400)
 	post(t, b, "/api/bugs/triage-result", `{"bugId":"missing","boundaryVerdict":"needs_human"}`, 404)
 	got = update("triage-result", `{"bugId":"one","boundaryVerdict":"in_scope_frontend","triageSummary":"layout"}`)
-	if got.ColumnStatus != "needs_human" || got.TriageSummary != "layout" || calls != 1 {
+	if got.ColumnStatus != "needs_human" || got.TriageSummary != "layout" {
 		t.Fatalf("%+v", got)
 	}
 }

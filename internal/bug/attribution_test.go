@@ -2,7 +2,6 @@ package bug
 
 import (
 	"context"
-	"reflect"
 	"slices"
 	"testing"
 
@@ -28,11 +27,7 @@ func storyEngine(t *testing.T, classifier BoundaryClassifier) (*Engine, *config.
 
 func TestSyncUsesLinkedStoryAcrossOverlappingQueries(t *testing.T) {
 	ctx := t.Context()
-	branches := make(map[string]string)
-	engine, cfg := storyEngine(t, classifyFunc(func(_ context.Context, p config.BugProjectConfig, report boundary.Report) boundary.Result {
-		branches[report.Title] = p.TargetBranch
-		return frontendFinding()
-	}))
+	engine, cfg := storyEngine(t, nil)
 	cart, checkout := cfg.Projects[0], cfg.Projects[1]
 	other := cart
 	other.ID, other.MeegleProjectKey, other.TargetBranch = "other", "elsewhere", "other-branch"
@@ -51,11 +46,6 @@ func TestSyncUsesLinkedStoryAcrossOverlappingQueries(t *testing.T) {
 	summary, err := engine.SyncMeegle(ctx, SyncRequest{}, source)
 	if err != nil || len(summary.Errors) != 0 || summary.Created != 5 || summary.Unchanged != 0 || summary.Projects != 3 {
 		t.Fatalf("sync = %+v, %v", summary, err)
-	}
-	if !reflect.DeepEqual(branches, map[string]string{
-		"First": checkout.TargetBranch, "Second": cart.TargetBranch, "Unknown": "", "No link": "", "Elsewhere": other.TargetBranch,
-	}) {
-		t.Fatalf("triage branches = %v", branches)
 	}
 	check := func(key, workItem, projectID, storyID, storyName string) store.BugCard {
 		t.Helper()
@@ -105,12 +95,7 @@ func TestInboundChatAttributionAndMeegleBackfill(t *testing.T) {
 		{"direct", "", "", "", true},
 	} {
 		t.Run(tc.chat, func(t *testing.T) {
-			engine, cfg := storyEngine(t, classifyFunc(func(_ context.Context, p config.BugProjectConfig, _ boundary.Report) boundary.Result {
-				if p.ID != tc.project {
-					t.Fatalf("unexpected inbound project = %+v", p)
-				}
-				return boundary.Result{Verdict: store.BoundaryNeedsHuman}
-			}))
+			engine, cfg := storyEngine(t, nil)
 			ctx := t.Context()
 			event := groupMessage("report", "@bot /bug Button is broken")
 			event.ChatID = tc.chat
@@ -160,12 +145,7 @@ func TestInboundChatAttributionAndMeegleBackfill(t *testing.T) {
 }
 
 func TestSyncPrefersLinkedRowOverIncompleteDuplicate(t *testing.T) {
-	engine, cfg := storyEngine(t, classifyFunc(func(_ context.Context, p config.BugProjectConfig, _ boundary.Report) boundary.Result {
-		if p.ID != "checkout" {
-			t.Fatalf("triaged an incomplete row with project %q", p.ID)
-		}
-		return frontendFinding()
-	}))
+	engine, cfg := storyEngine(t, nil)
 	source := &syncSource{byStory: map[string][]meegle.Bug{
 		"Cart":     {{ID: "1"}},
 		"Checkout": {{ID: "1", LinkedStoryID: "20", LinkedStoryName: "Checkout"}},
@@ -182,17 +162,9 @@ func TestSyncPrefersLinkedRowOverIncompleteDuplicate(t *testing.T) {
 	}
 }
 
-func TestSyncRetriagesUnmappedCardsAfterStoryAttribution(t *testing.T) {
+func TestSyncMapsUnmappedCardsAfterStoryAttribution(t *testing.T) {
 	ctx := t.Context()
-	var branches []string
-	engine, cfg := storyEngine(t, classifyFunc(func(_ context.Context, p config.BugProjectConfig, _ boundary.Report) boundary.Result {
-		branches = append(branches, p.TargetBranch)
-		if p.WorkspaceRoot == "" {
-			return boundary.Result{Verdict: store.BoundaryNeedsHuman, Reason: "No frontend workspace is mapped to this report."}
-		}
-		return frontendFinding()
-	}))
-	cfg.AutoDispatchFix = false // Verify story attribution re-triage without starting a Solo fix.
+	engine, cfg := storyEngine(t, nil)
 	cart, checkout := cfg.Projects[0], cfg.Projects[1]
 	cfg.Projects = cfg.Projects[:1]
 	key := cart.MeegleProjectKey
@@ -222,7 +194,7 @@ func TestSyncRetriagesUnmappedCardsAfterStoryAttribution(t *testing.T) {
 	}
 	checkSync(0, 1, 1)
 	if card, err := engine.db.GetBugCardByMeegleWorkItem(ctx, key, "2"); err != nil || card.ProjectID != checkout.ID ||
-		card.WorkspaceRoot != "" || card.ColumnStatus != store.ColumnNeedsHuman {
+		card.WorkspaceRoot != "" || card.ColumnStatus != store.ColumnTriaging {
 		t.Fatalf("story without a workspace = %+v, %v", card, err)
 	}
 
@@ -230,15 +202,12 @@ func TestSyncRetriagesUnmappedCardsAfterStoryAttribution(t *testing.T) {
 	bound = checkout
 	checkSync(0, 2, 0)
 	checkSync(0, 0, 2)
-	if !slices.Equal(branches, []string{"", "", cart.TargetBranch, checkout.TargetBranch}) {
-		t.Fatalf("triage branches = %q", branches)
-	}
 	for id, project := range map[string]config.BugProjectConfig{"1": cart, "2": checkout} {
 		card, err := engine.db.GetBugCardByMeegleWorkItem(ctx, key, id)
 		if err != nil || card.ProjectID != project.ID || card.MeegleStoryID != project.MeegleStoryID ||
 			card.WorkspaceRoot != project.WorkspaceRoot || card.ColumnStatus != store.ColumnTriaging ||
-			card.BoundaryVerdict != store.BoundaryFrontendLocal {
-			t.Fatalf("re-triaged card %s = %+v, %v", id, card, err)
+			card.BoundaryVerdict != store.BoundaryUnknown {
+			t.Fatalf("mapped card %s = %+v, %v", id, card, err)
 		}
 	}
 }

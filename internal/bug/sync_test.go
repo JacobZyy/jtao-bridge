@@ -11,7 +11,6 @@ import (
 	"github.com/JacobZyy/jtao-bridge/internal/boundary"
 	"github.com/JacobZyy/jtao-bridge/internal/channel/meegle"
 	"github.com/JacobZyy/jtao-bridge/internal/config"
-	"github.com/JacobZyy/jtao-bridge/internal/jtaocli"
 	"github.com/JacobZyy/jtao-bridge/internal/store"
 )
 
@@ -117,11 +116,11 @@ func TestSyncReassignedAndReturnedBug(t *testing.T) {
 	}
 	source.items[ref.ProjectKey][0].CurrentStatusOperators = []meegle.UserInfo{{UserKey: "a", Name: "Alex"}, me}
 	got := sync(1)
-	if got.AssistOnly || got.ID != first.ID || got.ColumnStatus != store.ColumnTriaging || got.BoundaryVerdict != store.BoundaryFrontendLocal ||
-		got.BoundaryReason != frontendFinding().Reason || got.ExternalSyncStatus != store.SyncNotSynced || triages != 1 {
+	if got.AssistOnly || got.ID != first.ID || got.ColumnStatus != store.ColumnTriaging || got.BoundaryVerdict != store.BoundaryUnknown ||
+		got.BoundaryReason != "" || got.ExternalSyncStatus != store.SyncNotSynced || triages != 0 {
 		t.Fatalf("returned card = %+v, triages = %d", got, triages)
 	}
-	if repeated := sync(0); !reflect.DeepEqual(got, repeated) || triages != 1 || source.userReads != 4 ||
+	if repeated := sync(0); !reflect.DeepEqual(got, repeated) || triages != 0 || source.userReads != 4 ||
 		!slices.Equal(source.reads, []meegle.WorkItemRef{ref, ref}) {
 		t.Fatalf("repeat sync = %+v, triages = %d, user reads = %d, snapshots = %+v", repeated, triages, source.userReads, source.reads)
 	}
@@ -241,16 +240,10 @@ func TestSyncNeverDiscoversUnconfiguredSpaces(t *testing.T) {
 	}
 }
 
-func TestSyncSkipsHistoricalBugsAndTriagesReopenedAndOpenCardsOnce(t *testing.T) {
+func TestSyncSkipsHistoricalBugsAndQueuesReopenedAndOpenCards(t *testing.T) {
 	var classified []string
-	engine, cfg := engineFixture(t, false, classifyFunc(func(_ context.Context, project config.BugProjectConfig, report boundary.Report) boundary.Result {
+	engine, cfg := engineFixture(t, false, classifyFunc(func(_ context.Context, _ config.BugProjectConfig, report boundary.Report) boundary.Result {
 		classified = append(classified, report.Title)
-		if project.WorkspaceRoot == "" {
-			t.Fatal("triage missing mapped workspace")
-		}
-		if report.Title == "Unclassified" {
-			return boundary.Result{Verdict: store.BoundaryOutOfScopeBackend}
-		}
 		return frontendFinding()
 	}), nil)
 	engine.BindStory = func(context.Context, config.BugProjectConfig, meegle.Bug) (config.BugProjectConfig, error) {
@@ -291,7 +284,7 @@ func TestSyncSkipsHistoricalBugsAndTriagesReopenedAndOpenCardsOnce(t *testing.T)
 	}
 	summary, err = engine.SyncMeegle(t.Context(), SyncRequest{}, source)
 	if err != nil || summary.Created != 0 || summary.Updated != 0 || summary.Unchanged != 3 || len(summary.Errors) != 0 ||
-		!slices.Equal(classified, []string{"Reopened", "Unclassified", "New bug"}) {
+		len(classified) != 0 {
 		t.Fatalf("repeat sync = %+v, %v, classified = %v", summary, err, classified)
 	}
 	cards, err := engine.db.ListBugCards(t.Context())
@@ -305,18 +298,18 @@ func TestSyncSkipsHistoricalBugsAndTriagesReopenedAndOpenCardsOnce(t *testing.T)
 				t.Errorf("upstream closure interrupted a local resolution = %+v", card)
 			}
 		case "resolved":
-			if card.ColumnStatus != store.ColumnTriaging || card.BoundaryVerdict != store.BoundaryFrontendLocal ||
+			if card.ColumnStatus != store.ColumnTriaging || card.BoundaryVerdict != store.BoundaryUnknown ||
 				card.Title != "Reopened" || card.ResolutionReasonFinal != "" ||
 				card.ExternalSyncStatus != store.SyncNotSynced || card.ExternalSyncError != "" {
 				t.Errorf("reopened local card = %+v", card)
 			}
 		case "unclassified":
-			if card.ColumnStatus != store.ColumnOutOfScope {
-				t.Errorf("missing backend triage = %+v", card)
+			if card.ColumnStatus != store.ColumnTriaging {
+				t.Errorf("expected queued triage = %+v", card)
 			}
 		case "new":
-			if card.BoundaryVerdict != store.BoundaryFrontendLocal || card.ColumnStatus != store.ColumnTriaging {
-				t.Errorf("expected read-only frontend triage = %+v", card)
+			if card.BoundaryVerdict != store.BoundaryUnknown || card.ColumnStatus != store.ColumnTriaging {
+				t.Errorf("expected queued triage = %+v", card)
 			}
 		default:
 			t.Errorf("unexpected historical card = %+v", card)
@@ -520,74 +513,14 @@ func TestSyncClearsResolvedSyncFailedWhenUpstreamTerminal(t *testing.T) {
 	}
 }
 
-func TestSyncAutoDispatchesFrontendFixWhenEnabled(t *testing.T) {
-	var created []jtaocli.CreateRequest
-	ran := make(chan jtaocli.SoloOptions, 2)
-	engine, cfg := engineFixture(t, true, classifyFunc(func(_ context.Context, _ config.BugProjectConfig, report boundary.Report) boundary.Result {
-		switch report.Title {
-		case "Backend bug":
-			return boundary.Result{Verdict: store.BoundaryOutOfScopeBackend, Reason: "Backend API bug"}
-		case "Needs human":
-			return boundary.Result{Verdict: store.BoundaryNeedsHuman, Reason: "Missing reproduction"}
-		default:
-			return frontendFinding()
-		}
-	}), workStub{
-		create: func(_ context.Context, req jtaocli.CreateRequest) (jtaocli.WorkItem, error) {
-			created = append(created, req)
-			return jtaocli.WorkItem{ID: req.ID, Title: req.Title, Status: "active"}, nil
-		},
-		run: func(_ context.Context, _, _ string, opts jtaocli.SoloOptions) (jtaocli.SoloResult, error) {
-			ran <- opts
-			var res jtaocli.SoloResult
-			res.Run.Status = "done"
-			return res, nil
-		},
-	})
-	project := cfg.Projects[0]
-	source := &syncSource{items: map[string][]meegle.Bug{project.MeegleProjectKey: {
-		{ID: "fe-1", Title: "Hide batch actions on All tab", StatusKey: "OPEN"},
-		{ID: "be-1", Title: "Backend bug", StatusKey: "OPEN"},
-		{ID: "nh-1", Title: "Needs human", StatusKey: "OPEN"},
-	}}}
-	summary, err := engine.SyncMeegle(t.Context(), SyncRequest{}, source)
-	if err != nil || len(summary.Errors) != 0 || summary.Created != 3 {
-		t.Fatalf("sync = %+v, %v", summary, err)
-	}
-	engine.WaitForRuns()
-	if len(created) != 1 || !sameWorkspace(created[0].Workspace, project.WorkspaceRoot) || created[0].Title != "Hide batch actions on All tab" {
-		t.Fatalf("created work items = %+v", created)
-	}
-	select {
-	case opts := <-ran:
-		if opts.DeliveryMode != project.DeliveryMode {
-			t.Fatalf("solo options = %+v", opts)
-		}
-	default:
-		t.Fatal("expected Solo fix run")
-	}
-	feCard, err := engine.db.GetBugCardByMeegleWorkItem(t.Context(), project.MeegleProjectKey, "fe-1")
-	if err != nil || feCard.ColumnStatus != store.ColumnFixing || feCard.BoundaryVerdict != store.BoundaryFrontendLocal {
-		t.Fatalf("frontend card = %+v, %v", feCard, err)
-	}
-	links, err := engine.db.ListBugWorkItemLinks(t.Context(), feCard.ID)
-	if err != nil || len(links) != 1 || links[0].WorkItemID != created[0].ID {
-		t.Fatalf("links = %+v, %v", links, err)
-	}
-	summary, err = engine.SyncMeegle(t.Context(), SyncRequest{}, source)
-	if err != nil || len(summary.Errors) != 0 || summary.Unchanged != 3 || len(created) != 1 {
-		t.Fatalf("repeat sync = %+v, %v, created = %d", summary, err, len(created))
-	}
-}
-
-func TestT3ThreadSyncAndHeadlessFallback(t *testing.T) {
+func TestT3ThreadSync(t *testing.T) {
 	ctx := t.Context()
 	calls := 0
 	e, cfg := engineFixture(t, true, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
 		calls++
 		return frontendFinding()
 	}), nil)
-	t.Setenv("JTAO_BRIDGE_TRIAGE_MODE", "t3_thread")
+
 	cfg.Projects[0].MeegleStoryID = "23"
 	e.currentConfig = func() config.Config { return cfg }
 	key := cfg.Projects[0].MeegleProjectKey
@@ -609,17 +542,22 @@ func TestT3ThreadSyncAndHeadlessFallback(t *testing.T) {
 			t.Fatalf("%+v %v calls=%d", c, err, calls)
 		}
 		if c.AssistOnly {
-			if _, err := e.Triage(ctx, TriageRequest{BugID: c.ID, ForceHeadless: true}); !errors.Is(err, ErrInvalidTransition) {
+			if _, err := e.Triage(ctx, TriageRequest{BugID: c.ID}); !errors.Is(err, ErrInvalidTransition) {
 				t.Fatalf("assist triage: %v", err)
 			}
 		}
 	}
-	cfg.AutoDispatchFix = false
-	t.Setenv("JTAO_BRIDGE_TRIAGE_MODE", "codex_headless")
+	mine, err := e.db.GetBugCardByMeegleWorkItem(ctx, key, "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.RecordTriageResult(ctx, RecordTriageResultRequest{BugID: mine.ID, BoundaryVerdict: store.BoundaryFrontendLocal, TriageSummary: "verified in thread", ColumnStatus: store.ColumnTriaging}); err != nil {
+		t.Fatal(err)
+	}
 	sync()
-	sync()
-	if calls != 1 {
-		t.Fatalf("expected one personal classification, got %d", calls)
+	got, err := e.db.GetBugCard(ctx, mine.ID)
+	if err != nil || got.TriageSummary != "verified in thread" || got.BoundaryVerdict != store.BoundaryFrontendLocal || got.ColumnStatus != store.ColumnTriaging || calls != 0 {
+		t.Fatalf("refresh replaced findings: %+v, %v", got, err)
 	}
 }
 

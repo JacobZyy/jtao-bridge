@@ -25,10 +25,12 @@ func (b *Bridge) Handler() http.Handler {
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, b.Health(r.Context()))
 	})
-	mux.HandleFunc("GET /api/bugs/overview", func(w http.ResponseWriter, r *http.Request) {
+	overview := func(w http.ResponseWriter, r *http.Request) {
 		snapshot, err := b.Overview(r.Context())
 		writeResult(w, snapshot, err)
-	})
+	}
+	mux.HandleFunc("GET /api/bugs/overview", overview)
+	mux.HandleFunc("GET /api/bugs/snapshot", overview)
 	mux.HandleFunc("GET /api/bugs/events", func(w http.ResponseWriter, r *http.Request) {
 		b.events(w, r, 20*time.Second)
 	})

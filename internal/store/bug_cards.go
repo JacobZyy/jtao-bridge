@@ -335,6 +335,18 @@ func (s *Store) UpdateBugCard(ctx context.Context, card BugCard) error {
 		append(cardArgs(card), time.Now().UTC(), card.ID)...)
 }
 
+// BindMissingBugWorkspace preserves findings recorded while a story was being resolved.
+func (s *Store) BindMissingBugWorkspace(ctx context.Context, id, workspace string) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `UPDATE bug_cards SET workspace_root=?, updated_at=?
+WHERE id=? AND workspace_root='' AND assist_only=0 AND external_sync_status<>'syncing'
+AND column_status IN ('triaging','needs_human')`, workspace, time.Now().UTC(), id)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count != 0, err
+}
+
 // UpdateMutableBugCard keeps stale writes from other bridge processes from overwriting a resolution.
 func (s *Store) UpdateMutableBugCard(ctx context.Context, card BugCard) error {
 	return s.execExisting(ctx, updateCard+mutableCardCondition,

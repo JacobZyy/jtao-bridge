@@ -77,7 +77,7 @@ func TestDispatchRequiresLocalMappingForStory(t *testing.T) {
 func TestDispatchUsesMatchedRepoForCreationLinkAndSolo(t *testing.T) {
 	for _, tc := range []struct {
 		name                  string
-		auto, override, alias bool
+		override, alias       bool
 		projectRole, repoRole config.RepoRole
 		branch                string
 	}{
@@ -85,7 +85,6 @@ func TestDispatchUsesMatchedRepoForCreationLinkAndSolo(t *testing.T) {
 		{name: "equivalent override", alias: true, projectRole: config.RepoRoleFullstack},
 		{name: "explicit frontend on backend project", projectRole: config.RepoRoleBackend, repoRole: config.RepoRoleFrontend, branch: "web"},
 		{name: "switch to bound repo", override: true, projectRole: config.RepoRoleFrontend, repoRole: config.RepoRoleFullstack, branch: "mobile"},
-		{name: "auto without primary", auto: true, projectRole: config.RepoRoleFrontend, branch: "release/mobile"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root, err := filepath.EvalSymlinks(t.TempDir())
@@ -111,7 +110,7 @@ func TestDispatchUsesMatchedRepoForCreationLinkAndSolo(t *testing.T) {
 				},
 			}
 			classified := 0
-			engine, cfg := engineFixture(t, tc.auto, classifyFunc(func(_ context.Context, p config.BugProjectConfig, report boundary.Report) boundary.Result {
+			engine, cfg := engineFixture(t, false, classifyFunc(func(_ context.Context, p config.BugProjectConfig, report boundary.Report) boundary.Result {
 				classified++
 				if tc.override && (p.WorkspaceRoot != root || p.TargetBranch != tc.branch || p.RepoRole != tc.repoRole ||
 					len(p.BoundRepos) != 0 || len(report.ImagePaths) != 1) {
@@ -125,42 +124,35 @@ func TestDispatchUsesMatchedRepoForCreationLinkAndSolo(t *testing.T) {
 			project := &cfg.Projects[0]
 			project.RepoRole, project.TargetBranch = tc.projectRole, "desktop"
 			project.BoundRepos = []config.BoundRepo{{Name: "mobile", WorkspaceRoot: alias, Branch: tc.branch, RepoRole: tc.repoRole}}
-			if tc.auto {
-				project.WorkspaceRoot = ""
-				if handled, err := engine.HandleInbound(t.Context(), groupMessage("om_mobile", "Bug: mobile selector is broken")); !handled || err != nil {
-					t.Fatalf("automatic dispatch = %t, %v", handled, err)
-				}
+			card := addCard(t, engine, cfg, store.ColumnTriaging)
+			req := DispatchRequest{BugID: card.ID}
+			if tc.override || tc.alias {
+				req.WorkspaceRoot = alias
+			}
+			if tc.override {
+				card.MeegleWorkItemID, card.Description = "42", "![shot](https://img.test/a.jpg)"
+				engine.CacheDir = t.TempDir()
+				engine.Downloader = downloadFunc(func(_, _, _, path string) error {
+					return os.WriteFile(path, []byte("screenshot"), 0o600)
+				})
 			} else {
-				card := addCard(t, engine, cfg, store.ColumnTriaging)
-				req := DispatchRequest{BugID: card.ID}
-				if tc.override || tc.alias {
-					req.WorkspaceRoot = alias
-				}
-				if tc.override {
-					card.MeegleWorkItemID, card.Description = "42", "![shot](https://img.test/a.jpg)"
-					engine.CacheDir = t.TempDir()
-					engine.Downloader = downloadFunc(func(_, _, _, path string) error {
-						return os.WriteFile(path, []byte("screenshot"), 0o600)
-					})
-				} else {
-					card.WorkspaceRoot = root
-				}
-				if err := engine.db.UpdateBugCard(t.Context(), card); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := engine.DispatchFix(t.Context(), req); err != nil {
-					t.Fatal(err)
-				}
+				card.WorkspaceRoot = root
+			}
+			if err := engine.db.UpdateBugCard(t.Context(), card); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := engine.DispatchFix(t.Context(), req); err != nil {
+				t.Fatal(err)
 			}
 			engine.WaitForRuns()
-			card := onlyCard(t, engine)
+			card = onlyCard(t, engine)
 			links, err := engine.db.ListBugWorkItemLinks(t.Context(), card.ID)
 			if err != nil || card.ColumnStatus != store.ColumnFixing || card.WorkspaceRoot != root ||
 				len(links) != 1 || links[0].WorkspacePath != root || links[0].WorkItemID != created.ID ||
 				created.Workspace != root || soloWorkspace != root || soloID != created.ID || baseRef != tc.branch {
 				t.Fatalf("card = %+v, links = %+v (%v), create = %+v, Solo = %q %q %q", card, links, err, created, soloWorkspace, soloID, baseRef)
 			}
-			if tc.auto || tc.override {
+			if tc.override {
 				if classified != 1 || !strings.Contains(created.Objective, "file:src/Mobile.tsx:8") {
 					t.Fatalf("expected fresh evidence from the target: %d calls, %s", classified, created.Objective)
 				}
@@ -234,13 +226,15 @@ func TestDispatchFailureIsRecordedWithoutLosingTheIMReport(t *testing.T) {
 			return jtaocli.WorkStatus{}, failure
 		},
 	}
-	engine, _ := engineFixture(t, true, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
-		return frontendFinding()
-	}), worker)
+	engine, _ := engineFixture(t, true, nil, worker)
 	if handled, err := engine.HandleInbound(t.Context(), groupMessage("om_bug", "The checkout button is broken")); !handled || err != nil {
 		t.Fatalf("handle inbound = %t, %v", handled, err)
 	}
-	card := onlyCard(t, engine)
+	recordFrontend(t, engine)
+	card, err := engine.DispatchFix(t.Context(), DispatchRequest{BugID: onlyCard(t, engine).ID})
+	if !errors.Is(err, failure) {
+		t.Fatal(err)
+	}
 	if card.ColumnStatus != store.ColumnNeedsHuman || !strings.Contains(card.TriageSummary, failure.Error()) || len(card.DecisionQuestions) != 1 {
 		t.Fatalf("dispatch failure was not recorded: %+v", card)
 	}

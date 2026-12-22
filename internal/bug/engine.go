@@ -112,17 +112,11 @@ func (e *Engine) HandleInbound(ctx context.Context, event gateway.InboundEvent) 
 	if err := e.db.CreateBugCard(ctx, card); err != nil {
 		return true, fmt.Errorf("create bug card: %w", err)
 	}
-	if cfg.EffectiveTriageMode() == config.TriageModeT3Thread {
-		return true, nil
-	}
-	_, err := e.triage(ctx, card, project, report, cfg.AutoDispatchFix)
-	return true, err
+	return true, nil
 }
 
 type TriageRequest struct {
-	ForceHeadless bool   `json:"forceHeadless,omitempty"`
-	BugID         string `json:"bugId"`
-	ExtraContext  string `json:"extraContext,omitempty"`
+	BugID string `json:"bugId"`
 }
 
 func (e *Engine) Triage(ctx context.Context, req TriageRequest) (store.BugCard, error) {
@@ -138,18 +132,12 @@ func (e *Engine) Triage(ctx context.Context, req TriageRequest) (store.BugCard, 
 	if _, running := e.activeRuns.Load(card.ID); running {
 		return card, fmt.Errorf("%w: a Solo fix is running", ErrInvalidTransition)
 	}
-	cfg := e.currentConfig()
-	if cfg.EffectiveTriageMode() == config.TriageModeT3Thread && !req.ForceHeadless {
-		card.ColumnStatus = store.ColumnTriaging
-		card.BoundaryVerdict = store.BoundaryUnknown
-		if err := e.updateMutableCard(ctx, card); err != nil {
-			return card, err
-		}
-		return e.db.GetBugCard(ctx, card.ID)
+	card.ColumnStatus = store.ColumnTriaging
+	card.BoundaryVerdict = store.BoundaryUnknown
+	if err := e.updateMutableCard(ctx, card); err != nil {
+		return card, err
 	}
-	project, _ := mappedProject(cfg.Projects, card, card.WorkspaceRoot)
-	report := boundary.Report{Title: card.Title, Description: card.Description, ExtraContext: req.ExtraContext}
-	return e.triage(ctx, card, project, report, cfg.AutoDispatchFix)
+	return e.db.GetBugCard(ctx, card.ID)
 }
 
 func (e *Engine) classify(ctx context.Context, card store.BugCard, project config.BugProjectConfig, report boundary.Report) boundary.Result {
@@ -164,40 +152,6 @@ func (e *Engine) classify(ctx context.Context, card store.BugCard, project confi
 		}
 	}
 	return e.classifier.Classify(ctx, project, report)
-}
-
-func (e *Engine) triage(ctx context.Context, card store.BugCard, project config.BugProjectConfig, report boundary.Report, autoDispatch bool) (store.BugCard, error) {
-	result := e.classify(ctx, card, project, report)
-	updated := applyTriage(card, project, result)
-	if sameWorkspace(updated.WorkspaceRoot, card.WorkspaceRoot) && card.BoundaryVerdict == store.BoundaryFrontendLocal &&
-		updated.BoundaryVerdict == store.BoundaryFrontendLocal {
-		switch card.ColumnStatus {
-		case store.ColumnFixing, store.ColumnPendingVerify:
-			updated.ColumnStatus = card.ColumnStatus
-			updated.VerifyGuide = card.VerifyGuide
-			updated.ResolutionReasonDraft = card.ResolutionReasonDraft
-		}
-	}
-	if err := e.updateMutableCard(ctx, updated); err != nil {
-		return card, err
-	}
-	if !autoDispatch || e.currentConfig().EffectiveTriageMode() == config.TriageModeT3Thread || updated.BoundaryVerdict != store.BoundaryFrontendLocal || updated.ColumnStatus != store.ColumnTriaging {
-		return e.db.GetBugCard(ctx, card.ID)
-	}
-	links, err := e.db.ListBugWorkItemLinks(ctx, card.ID)
-	if err != nil {
-		return updated, err
-	}
-	if len(links) > 0 {
-		return e.db.GetBugCard(ctx, card.ID)
-	}
-	updated, err = e.dispatch(ctx, updated, project, DispatchRequest{BugID: card.ID})
-	// Dispatch failures recorded on the card are visible without interrupting
-	// an IM listener on a recoverable jtao CLI failure.
-	if err != nil && updated.ColumnStatus == store.ColumnNeedsHuman && errors.Is(err, errWorkCreate) {
-		return updated, nil
-	}
-	return updated, err
 }
 
 func applyTriage(card store.BugCard, project config.BugProjectConfig, result boundary.Result) store.BugCard {

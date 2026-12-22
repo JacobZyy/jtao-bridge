@@ -22,6 +22,9 @@ import (
 
 const Version = "0.1.0"
 
+// Commit is the Git SHA supplied at link time.
+var Commit = "unknown"
+
 // Bridge owns the runtime shared by HTTP, MCP, and the local CLI.
 type Bridge struct {
 	ctx               context.Context

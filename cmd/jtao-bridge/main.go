@@ -30,6 +30,13 @@ func newRootCommand(runner larkreg.Runner) *cobra.Command {
 		Use: "jtao-bridge", Short: "Feishu and Meegle bug bridge for jtao", Version: server.Version,
 		SilenceUsage: true, SilenceErrors: true,
 	}
+	root.AddCommand(&cobra.Command{
+		Use: "version", Short: "Print the Git commit SHA", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			_, err := fmt.Fprintln(cmd.OutOrStdout(), server.Commit)
+			return err
+		},
+	})
 	var addr string
 	serve := &cobra.Command{
 		Use: "serve", Short: "Serve the loopback HTTP and SSE API", Args: cobra.NoArgs,

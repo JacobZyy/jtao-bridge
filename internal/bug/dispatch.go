@@ -109,7 +109,7 @@ func (e *Engine) dispatch(ctx context.Context, card store.BugCard, project confi
 		mode = project.DeliveryMode
 	}
 	switch mode {
-	case config.DeliveryModeMergeAndPush, config.DeliveryModeBranchRelease, config.DeliveryModeLocalOnly:
+	case config.DeliveryModeMergeAndPush, config.DeliveryModeLocalOnly:
 	default:
 		return card, fmt.Errorf("%w %q", ErrInvalidDeliveryMode, mode)
 	}

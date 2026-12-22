@@ -111,7 +111,7 @@ func (c *Client) RunSolo(ctx context.Context, workspace, id string, opts SoloOpt
 	if id == "" {
 		return result, errors.New("jtao solo run requires a work item ID")
 	}
-	args := []string{"solo", "run", "--work-item", id, "--worktree"}
+	args := []string{"solo", "run", "--work-item", id, "--isolation-mode", "worktree"}
 	if opts.BaseRef != "" {
 		args = append(args, "--base-ref", opts.BaseRef)
 	}

@@ -21,7 +21,7 @@ func TestWorkItemCLIContracts(t *testing.T) {
 	req := CreateRequest{Workspace: workspace, ID: "fix-123", Title: "Fix checkout", Objective: "Preserve selection\nRun checks"}
 	wantArgs := map[string][]string{
 		"work create": {"--id", req.ID, "--title", req.Title, "--objective", req.Objective, "--blueprint", "bugfix", "--origin-client", "jtao-bridge", "--active=false", "--export-md=false"},
-		"solo run":    {"--work-item", req.ID, "--worktree"},
+		"solo run":    {"--work-item", req.ID, "--isolation-mode", "worktree"},
 		"work status": {"--id", req.ID},
 	}
 	responses := map[string]string{
@@ -58,10 +58,10 @@ func TestSoloOptionalFlags(t *testing.T) {
 	}{
 		{"branch", SoloOptions{BaseRef: "release/2026"}, []string{"--base-ref", "release/2026"}},
 		{"mode", SoloOptions{DeliveryMode: config.DeliveryModeLocalOnly}, []string{"--delivery-mode", "local_only"}},
-		{"both", SoloOptions{BaseRef: "release/2026", DeliveryMode: config.DeliveryModeBranchRelease}, []string{"--base-ref", "release/2026", "--delivery-mode", "branch_release"}},
+		{"both", SoloOptions{BaseRef: "release/2026", DeliveryMode: config.DeliveryModeMergeAndPush}, []string{"--base-ref", "release/2026", "--delivery-mode", "merge_and_push"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			want := append([]string{"solo", "run", "--work-item", "fix-1", "--worktree"}, tc.args...)
+			want := append([]string{"solo", "run", "--work-item", "fix-1", "--isolation-mode", "worktree"}, tc.args...)
 			want = append(want, "--workspace", "/repo", "--json")
 			client := New("", runFunc(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
 				if !slices.Equal(args, want) {

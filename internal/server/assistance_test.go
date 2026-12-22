@@ -21,7 +21,6 @@ import (
 
 func TestAssistOnlyHTTPAndSSE(t *testing.T) {
 	b := bridgeFixture(t)
-	post(t, b, "/api/bugs/config", `{"autoDispatchFix":true,"onlyAssignedToMe":false}`, 200)
 	var fail, closed atomic.Bool
 	var gets, downloads, unexpected atomic.Int32
 	b.meegle = meegle.New("", testRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {

@@ -92,11 +92,11 @@ func TestPollerDefaultsAndOwnerSync(t *testing.T) {
 	b.StartPoller()
 	const route = "/api/bugs/config"
 	config := responseAs[map[string]any](t, request(t, b, http.MethodGet, route, "", http.StatusOK))
-	if config["meeglePollIntervalMinutes"] != float64(20) || config["onlyAssignedToMe"] != true || config["groupChatMuted"] != true {
+	if config["meeglePollIntervalMinutes"] != float64(20) || config["groupChatMuted"] != true {
 		t.Fatalf("missing wire defaults: %v", config)
 	}
 	before := b.Health(t.Context()).Meegle.NextPollAt
-	post(t, b, route, `{"groupChatMuted":false,"onlyAssignedToMe":false,"projects":[{"id":"web","name":"Web",
+	post(t, b, route, `{"groupChatMuted":false,"projects":[{"id":"web","name":"Web",
 		"enabled":true,"meegleProjectKey":"web","repoRole":"frontend","deliveryMode":"local_only","feishuChatIds":["oc_team"]}]}`, http.StatusOK)
 	post(t, b, route, `{"meeglePollIntervalMinutes":-1}`, http.StatusBadRequest)
 	if next := b.Health(t.Context()).Meegle.NextPollAt; before != next {

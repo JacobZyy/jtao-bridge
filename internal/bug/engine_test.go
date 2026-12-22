@@ -50,7 +50,7 @@ func (stub workStub) Status(ctx context.Context, workspace, id string) (jtaocli.
 	return stub.status(ctx, workspace, id)
 }
 
-func engineFixture(t *testing.T, autoDispatch bool, classifier BoundaryClassifier, work WorkItems) (*Engine, config.Config) {
+func engineFixture(t *testing.T, classifier BoundaryClassifier, work WorkItems) (*Engine, config.Config) {
 	t.Helper()
 	db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
@@ -62,7 +62,6 @@ func engineFixture(t *testing.T, autoDispatch bool, classifier BoundaryClassifie
 	cfg.OwnerOpenID = "ou_owner"
 	cfg.AllowedChatIDs = []string{"oc_web"}
 	cfg.GroupChatMuted = new(bool)
-	cfg.AutoDispatchFix = autoDispatch
 	cfg.Projects = []config.BugProjectConfig{{
 		ID: "web", Name: "Web", Enabled: true, MeegleProjectKey: "web_project", MeegleBugType: "issue",
 		FeishuChatIDs: []string{"oc_web"}, RepoRole: config.RepoRoleFrontend, WorkspaceRoot: t.TempDir(),
@@ -90,7 +89,7 @@ func groupMessage(id, text string) gateway.InboundEvent {
 }
 
 func TestGatewaySpecialistIgnoresChatterAndDeduplicatesBugs(t *testing.T) {
-	engine, cfg := engineFixture(t, true, nil, nil)
+	engine, cfg := engineFixture(t, nil, nil)
 	ingress := gateway.New(cfg, engine.db, engine.HandleInbound)
 	for _, event := range []gateway.InboundEvent{
 		groupMessage("om_hello", "@Owner Thanks for the update"),
@@ -118,7 +117,7 @@ func TestGatewaySpecialistIgnoresChatterAndDeduplicatesBugs(t *testing.T) {
 }
 
 func TestEngineDropsMutedGroupReports(t *testing.T) {
-	engine, cfg := engineFixture(t, false, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
+	engine, cfg := engineFixture(t, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
 		return frontendFinding()
 	}), nil)
 	cfg.GroupChatMuted = nil
@@ -210,7 +209,7 @@ func TestDispatchAndReconcileVerifiedWorkItem(t *testing.T) {
 			return status, nil
 		},
 	}
-	engine, _ = engineFixture(t, true, nil, worker)
+	engine, _ = engineFixture(t, nil, worker)
 	if handled, err := engine.HandleInbound(t.Context(), groupMessage("om_bug", "The selector is broken")); !handled || err != nil {
 		t.Fatalf("handle inbound = %t, %v", handled, err)
 	}
@@ -259,7 +258,7 @@ func TestDispatchAndReconcileVerifiedWorkItem(t *testing.T) {
 }
 
 func TestManualMoveSupportsEachOpenColumn(t *testing.T) {
-	engine, cfg := engineFixture(t, false, nil, nil)
+	engine, cfg := engineFixture(t, nil, nil)
 	card := addCard(t, engine, cfg, store.ColumnTriaging)
 	for _, column := range []store.ColumnStatus{
 		store.ColumnFixing, store.ColumnNeedsHuman, store.ColumnOutOfScope, store.ColumnPendingVerify, store.ColumnTriaging,
@@ -330,7 +329,7 @@ func waitForSolo(t *testing.T, engine *Engine, id string) {
 
 func TestRecordTriageResult(t *testing.T) {
 	ctx := t.Context()
-	e, _ := engineFixture(t, true, nil, nil)
+	e, _ := engineFixture(t, nil, nil)
 	e.Meegle = meegle.New("", commandFunc(func(context.Context, string, ...string) ([]byte, []byte, error) {
 		t.Fatal("unexpected Meegle call")
 		return nil, nil, nil

@@ -71,7 +71,7 @@ func TestResolveBugBackfillsAndTransitionsWithOptionalReply(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			engine, cfg := engineFixture(t, false, nil, nil)
+			engine, cfg := engineFixture(t, nil, nil)
 			cfg.Projects[0].MeegleResolveFieldKey = tc.reasonKey
 			card := addCard(t, engine, cfg, store.ColumnPendingVerify)
 			card.MeegleWorkItemID = "98765"
@@ -166,7 +166,7 @@ func TestResolveBugBackfillsAndTransitionsWithOptionalReply(t *testing.T) {
 }
 
 func TestResolveRequiresApprovalForLocalCardsAndBindsReplyChoice(t *testing.T) {
-	engine, cfg := engineFixture(t, false, nil, nil)
+	engine, cfg := engineFixture(t, nil, nil)
 	card := addCard(t, engine, cfg, store.ColumnPendingVerify)
 	resolver := NewResolver(engine, nil, nil)
 	req := ResolveRequest{BugID: card.ID, ResolutionReason: "Verified"}
@@ -204,7 +204,7 @@ func TestResolveFromAnyOpenColumnWithLiveMeegleStates(t *testing.T) {
 		store.ColumnTriaging, store.ColumnFixing, store.ColumnNeedsHuman, store.ColumnOutOfScope, store.ColumnPendingVerify,
 	} {
 		t.Run(string(column), func(t *testing.T) {
-			engine, cfg := engineFixture(t, false, nil, nil)
+			engine, cfg := engineFixture(t, nil, nil)
 			cfg.Projects[0].MeegleResolveFieldKey = ""
 			cfg.Projects[0].MeegleBugType = "custom_issue"
 			card := addCard(t, engine, cfg, column)
@@ -254,7 +254,7 @@ func TestResolveFromAnyOpenColumnWithLiveMeegleStates(t *testing.T) {
 }
 
 func TestResolveMissingTransitionLeavesBugOpen(t *testing.T) {
-	engine, cfg := engineFixture(t, false, nil, nil)
+	engine, cfg := engineFixture(t, nil, nil)
 	card := addCard(t, engine, cfg, store.ColumnTriaging)
 	card.MeegleWorkItemID = "42"
 	if err := engine.db.UpdateBugCard(t.Context(), card); err != nil {
@@ -273,7 +273,7 @@ func TestResolveMissingTransitionLeavesBugOpen(t *testing.T) {
 }
 
 func TestResolveCommentFailureIsAuditedAndStillReplies(t *testing.T) {
-	engine, cfg := engineFixture(t, false, nil, nil)
+	engine, cfg := engineFixture(t, nil, nil)
 	card := addCard(t, engine, cfg, store.ColumnNeedsHuman)
 	card.MeegleWorkItemID = "42"
 	if err := engine.db.UpdateBugCard(t.Context(), card); err != nil {
@@ -305,7 +305,7 @@ func TestResolveCommentFailureIsAuditedAndStillReplies(t *testing.T) {
 }
 
 func TestResolveAmbiguousTransitionLeavesBugOpen(t *testing.T) {
-	engine, cfg := engineFixture(t, false, nil, nil)
+	engine, cfg := engineFixture(t, nil, nil)
 	card := addCard(t, engine, cfg, store.ColumnPendingVerify)
 	card.MeegleWorkItemID = "5"
 	if err := engine.db.UpdateBugCard(t.Context(), card); err != nil {
@@ -330,7 +330,7 @@ func TestResolveAmbiguousTransitionLeavesBugOpen(t *testing.T) {
 func TestResolveRecordsExternalFailureAndRequiresFreshApprovalToRetry(t *testing.T) {
 	for _, failed := range []string{"update", "transition-state", "reply"} {
 		t.Run(failed, func(t *testing.T) {
-			engine, cfg := engineFixture(t, false, nil, nil)
+			engine, cfg := engineFixture(t, nil, nil)
 			card := addCard(t, engine, cfg, store.ColumnPendingVerify)
 			card.MeegleWorkItemID = "5"
 			if err := engine.db.UpdateBugCard(t.Context(), card); err != nil {
@@ -402,7 +402,7 @@ func TestResolveInvalidatesCacheOnlyForRequiredStateFields(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			engine, cfg := engineFixture(t, false, nil, nil)
+			engine, cfg := engineFixture(t, nil, nil)
 			cfg.Projects[0].MeegleResolveFieldKey = ""
 			card := addCard(t, engine, cfg, store.ColumnPendingVerify)
 			card.MeegleWorkItemID = "5"

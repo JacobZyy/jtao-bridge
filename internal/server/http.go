@@ -165,10 +165,7 @@ func (b *Bridge) updateConfig(w http.ResponseWriter, r *http.Request) {
 		AllowedChatIDs            *[]string                  `json:"allowedChatIds"`
 		ChannelMode               *config.ChannelMode        `json:"channelMode"`
 		BotEnabled                *bool                      `json:"botEnabled"`
-		TriageMode                *config.TriageMode         `json:"triageMode"`
-		AutoDispatchFix           *bool                      `json:"autoDispatchFix"`
 		MeeglePollIntervalMinutes *int                       `json:"meeglePollIntervalMinutes"`
-		OnlyAssignedToMe          *bool                      `json:"onlyAssignedToMe"`
 		GroupChatMuted            *bool                      `json:"groupChatMuted"`
 		Projects                  *[]config.BugProjectConfig `json:"projects"`
 		RepoResolverCommand       *[]string                  `json:"repoResolverCommand"`
@@ -191,17 +188,8 @@ func (b *Bridge) updateConfig(w http.ResponseWriter, r *http.Request) {
 	if patch.BotEnabled != nil {
 		cfg.BotEnabled = *patch.BotEnabled
 	}
-	if patch.TriageMode != nil {
-		cfg.TriageMode = *patch.TriageMode
-	}
-	if patch.AutoDispatchFix != nil {
-		cfg.AutoDispatchFix = *patch.AutoDispatchFix
-	}
 	if patch.MeeglePollIntervalMinutes != nil {
 		cfg.MeeglePollIntervalMinutes = patch.MeeglePollIntervalMinutes
-	}
-	if patch.OnlyAssignedToMe != nil {
-		cfg.OnlyAssignedToMe = patch.OnlyAssignedToMe
 	}
 	if patch.GroupChatMuted != nil {
 		cfg.GroupChatMuted = patch.GroupChatMuted

@@ -540,15 +540,15 @@ func TestUnbindProjectRemovesChatFromAllBindings(t *testing.T) {
 	}
 }
 
-func TestAutomaticBindingPreservesBranchRelease(t *testing.T) {
+func TestAutomaticBindingPreservesLocalOnly(t *testing.T) {
 	b := bridgeFixture(t)
 	post(t, b, "/api/bugs/config", `{"projects":[{"id":"web","name":"Frontend","meegleProjectKey":"frontend",
-		"meegleStoryId":"42","repoRole":"frontend","deliveryMode":"branch_release","enabled":true}]}`, http.StatusOK)
+		"meegleStoryId":"42","repoRole":"frontend","deliveryMode":"local_only","enabled":true}]}`, http.StatusOK)
 	story := (meegle.ProjectInfo{ProjectKey: "frontend"}).Story("42", "Checkout")
 	project, err := b.saveBinding(t.Context(), story, bindingOptions{automatic: true, repos: []config.BoundRepo{{
 		Name: "web", WorkspaceRoot: t.TempDir(), RepoRole: config.RepoRoleFrontend,
 	}}})
-	if err != nil || project.DeliveryMode != config.DeliveryModeBranchRelease {
+	if err != nil || project.DeliveryMode != config.DeliveryModeLocalOnly {
 		t.Fatalf("automatic rebind = %+v, %v", project, err)
 	}
 }

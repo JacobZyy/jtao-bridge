@@ -43,7 +43,7 @@ func newServer(bridge *server.Bridge) *sdk.Server {
 		OutputSchema: mustSyncOutputSchema(),
 	}, bridge.Sync)
 	addTool(s, &sdk.Tool{
-		Name: "bug_triage", Description: "Re-run boundary classification for a bug card, optionally adding context.",
+		Name: "bug_triage", Description: "Requeue a bug for triage by bugId and reset its boundary verdict to unknown.",
 	}, bridge.Triage)
 	addTool(s, &sdk.Tool{
 		Name: "bug_record_triage", Description: "Save local triage findings without dispatch or external writes. Use in_scope_frontend, out_of_scope_backend, needs_human or unknown.",

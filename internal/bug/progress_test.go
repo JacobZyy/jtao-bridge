@@ -28,7 +28,7 @@ func TestMoveToFixingSyncsProgressOnlyOnce(t *testing.T) {
 		{"comment failed", available, "add", "refused", []string{"list-state-transitions", "transition-state", "add"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			engine, cfg := engineFixture(t, false, nil, nil)
+			engine, cfg := engineFixture(t, nil, nil)
 			card := addCard(t, engine, cfg, store.ColumnNeedsHuman)
 			card.MeegleWorkItemID = "123"
 			if err := engine.db.UpdateBugCard(t.Context(), card); err != nil {
@@ -86,7 +86,7 @@ func TestMoveToFixingSyncsProgressOnlyOnce(t *testing.T) {
 func TestDispatchStartsSoloEvenWhenMeegleRefusesTransition(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		started := make(chan struct{})
-		engine, cfg := engineFixture(t, false, nil, workStub{
+		engine, cfg := engineFixture(t, nil, workStub{
 			create: func(_ context.Context, req jtaocli.CreateRequest) (jtaocli.WorkItem, error) {
 				return jtaocli.WorkItem{ID: req.ID, Title: req.Title}, nil
 			},

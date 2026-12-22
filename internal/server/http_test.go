@@ -590,13 +590,13 @@ func TestMeeglePollingRespectsLiveIntervalAndDisable(t *testing.T) {
 func TestSyncConfigPatchPreservesExplicitZeroAndFalse(t *testing.T) {
 	b := bridgeFixture(t)
 	const route = "/api/bugs/config"
-	post(t, b, route, `{"meeglePollIntervalMinutes":0,"onlyAssignedToMe":false,"groupChatMuted":false}`, http.StatusOK)
+	post(t, b, route, `{"meeglePollIntervalMinutes":0,"groupChatMuted":false}`, http.StatusOK)
 	post(t, b, route, `{"meeglePollIntervalMinutes":-1}`, http.StatusBadRequest)
 	post(t, b, route, `{"meeglePollIntervalMinutes":1441}`, http.StatusBadRequest)
 	post(t, b, route, `{"allowedChatIds":["oc_team"]}`, http.StatusOK)
 	cfg := responseAs[config.Config](t, request(t, b, http.MethodGet, route, "", http.StatusOK))
 	saved, err := config.Load()
-	if err != nil || cfg.PollInterval() != 0 || cfg.SyncOnlyAssignedToMe() || cfg.IsGroupChatMuted() || !reflect.DeepEqual(cfg, wireConfig(saved)) {
+	if err != nil || cfg.PollInterval() != 0 || cfg.IsGroupChatMuted() || !reflect.DeepEqual(cfg, wireConfig(saved)) {
 		t.Fatalf("config = %+v, persisted = %+v, err = %v", cfg, saved, err)
 	}
 }
@@ -667,19 +667,8 @@ func TestSDKChannelUsesStoredCredentials(t *testing.T) {
 }
 
 func TestThreadTriageHTTP(t *testing.T) {
-	t.Setenv("JTAO_BRIDGE_TRIAGE_MODE", "")
 	b := bridgeFixture(t)
-	post(t, b, "/api/bugs/config", `{"triageMode":"bad"}`, 400)
-	cfg := responseAs[config.Config](t, post(t, b, "/api/bugs/config", `{"autoDispatchFix":true}`, 200))
-	if cfg.TriageMode != "t3_thread" {
-		t.Fatal(cfg.TriageMode)
-	}
-	for _, route := range []string{"/api/bugs/config", "/api/bugs/overview", "/api/bugs/snapshot"} {
-		got := responseAs[map[string]any](t, request(t, b, "GET", route, "", 200))
-		if got["triageMode"] != "t3_thread" {
-			t.Fatalf("%s: %v", route, got)
-		}
-	}
+	cfg := b.currentConfig()
 	addCard(t, b, store.BugCard{ID: "one", WorkspaceRoot: cfg.Projects[0].WorkspaceRoot, ColumnStatus: store.ColumnNeedsHuman, BoundaryVerdict: store.BoundaryNeedsHuman})
 	update := func(route, body string) store.BugCardWithLinks {
 		t.Helper()

@@ -10,13 +10,6 @@ import (
 	"time"
 )
 
-type TriageMode string
-
-const TriageModeT3Thread TriageMode = "t3_thread"
-
-// The retired JTAO_BRIDGE_TRIAGE_MODE override no longer selects a runner.
-func (Config) EffectiveTriageMode() TriageMode { return TriageModeT3Thread }
-
 type ChannelMode string
 
 const (
@@ -35,9 +28,8 @@ const (
 type DeliveryMode string
 
 const (
-	DeliveryModeMergeAndPush  DeliveryMode = "merge_and_push"
-	DeliveryModeBranchRelease DeliveryMode = "branch_release"
-	DeliveryModeLocalOnly     DeliveryMode = "local_only"
+	DeliveryModeMergeAndPush DeliveryMode = "merge_and_push"
+	DeliveryModeLocalOnly    DeliveryMode = "local_only"
 )
 
 type Config struct {
@@ -45,10 +37,7 @@ type Config struct {
 	AllowedChatIDs            []string           `json:"allowedChatIds"`
 	ChannelMode               ChannelMode        `json:"channelMode"`
 	BotEnabled                bool               `json:"botEnabled"`
-	TriageMode                TriageMode         `json:"triageMode,omitempty"`
-	AutoDispatchFix           bool               `json:"autoDispatchFix"`
 	MeeglePollIntervalMinutes *int               `json:"meeglePollIntervalMinutes,omitempty"`
-	OnlyAssignedToMe          *bool              `json:"onlyAssignedToMe,omitempty"`
 	GroupChatMuted            *bool              `json:"groupChatMuted,omitempty"`
 	Projects                  []BugProjectConfig `json:"projects"`
 	RepoResolverCommand       []string           `json:"repoResolverCommand"`
@@ -94,7 +83,6 @@ type BoundRepo struct {
 
 func Default() Config {
 	return Config{
-		TriageMode:          TriageModeT3Thread,
 		ChannelMode:         ChannelModeLarkCLI,
 		AllowedChatIDs:      []string{},
 		Projects:            []BugProjectConfig{},
@@ -112,10 +100,6 @@ func (cfg Config) PollIntervalMinutes() int {
 
 func (cfg Config) PollInterval() time.Duration {
 	return time.Duration(cfg.PollIntervalMinutes()) * time.Minute
-}
-
-func (cfg Config) SyncOnlyAssignedToMe() bool {
-	return cfg.OnlyAssignedToMe == nil || *cfg.OnlyAssignedToMe
 }
 
 func (cfg Config) IsGroupChatMuted() bool {
@@ -161,9 +145,6 @@ func decodeConfig(path string, data []byte) (Config, error) {
 	}
 	if cfg == nil {
 		return Config{}, fmt.Errorf("config %q must be a JSON object", path)
-	}
-	if cfg.TriageMode == "" || cfg.TriageMode == "codex_headless" {
-		cfg.TriageMode = TriageModeT3Thread
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, fmt.Errorf("validate config %q: %w", path, err)
@@ -226,11 +207,6 @@ func saveFile(path, kind string, data []byte, replace bool) error {
 func (cfg Config) Validate() error {
 	if minutes := cfg.MeeglePollIntervalMinutes; minutes != nil && (*minutes < 0 || *minutes > 1440) {
 		return errors.New("meeglePollIntervalMinutes must be between 0 and 1440")
-	}
-	switch cfg.TriageMode {
-	case "", TriageModeT3Thread:
-	default:
-		return fmt.Errorf("invalid triageMode %q", cfg.TriageMode)
 	}
 	switch cfg.ChannelMode {
 	case ChannelModeLarkCLI, ChannelModeSDKWS:
@@ -304,7 +280,7 @@ func (project BugProjectConfig) validate() error {
 		return fmt.Errorf("invalid repoRole %q", project.RepoRole)
 	}
 	switch project.DeliveryMode {
-	case DeliveryModeMergeAndPush, DeliveryModeBranchRelease, DeliveryModeLocalOnly:
+	case DeliveryModeMergeAndPush, DeliveryModeLocalOnly:
 	default:
 		return fmt.Errorf("invalid deliveryMode %q", project.DeliveryMode)
 	}

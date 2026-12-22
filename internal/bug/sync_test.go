@@ -14,7 +14,12 @@ import (
 	"github.com/JacobZyy/jtao-bridge/internal/store"
 )
 
+func testOperators() []meegle.UserInfo {
+	return []meegle.UserInfo{{UserKey: "me"}}
+}
+
 type syncSource struct {
+	snapshot func(context.Context, meegle.WorkItemRef) (meegle.BugSnapshot, error)
 	spaces   []meegle.ProjectInfo
 	items    map[string][]meegle.Bug
 	byStory  map[string][]meegle.Bug
@@ -35,13 +40,14 @@ func (s *syncSource) ListBugsWithOptions(_ context.Context, opts meegle.ListBugs
 	return s.items[opts.ProjectKey], nil
 }
 
-type statusSource struct {
-	syncSource
-	status func(context.Context, meegle.WorkItemRef) (string, string, error)
+func (s *syncSource) CurrentUser(context.Context) (meegle.UserInfo, error) {
+	return meegle.UserInfo{UserKey: "me"}, nil
 }
-
-func (s *statusSource) GetBugStatus(ctx context.Context, item meegle.WorkItemRef) (string, string, error) {
-	return s.status(ctx, item)
+func (s *syncSource) GetBugSnapshot(ctx context.Context, key, id string) (meegle.BugSnapshot, error) {
+	if s.snapshot == nil {
+		return meegle.BugSnapshot{}, errors.New("unexpected snapshot lookup")
+	}
+	return s.snapshot(ctx, meegle.WorkItemRef{ProjectKey: key, WorkItemID: id})
 }
 
 type snapshotSource struct {
@@ -71,7 +77,7 @@ func (s *snapshotSource) GetBugSnapshot(ctx context.Context, projectKey, workIte
 
 func TestSyncReassignedAndReturnedBug(t *testing.T) {
 	triages := 0
-	engine, cfg := engineFixture(t, false, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
+	engine, cfg := engineFixture(t, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
 		triages++
 		return frontendFinding()
 	}), nil)
@@ -109,7 +115,6 @@ func TestSyncReassignedAndReturnedBug(t *testing.T) {
 		t.Fatalf("repeated reassignment changed card = %+v", got)
 	}
 	// A query that returns everyone's work cannot establish a return to me.
-	cfg.OnlyAssignedToMe = new(bool)
 	source.items = map[string][]meegle.Bug{ref.ProjectKey: {{ID: ref.WorkItemID, Title: first.Title, StatusKey: "OPEN"}}}
 	if got := sync(0); !reflect.DeepEqual(first, got) || triages != 0 {
 		t.Fatalf("unfiltered query reopened card = %+v", got)
@@ -127,7 +132,7 @@ func TestSyncReassignedAndReturnedBug(t *testing.T) {
 }
 
 func TestSyncMissingSnapshots(t *testing.T) {
-	engine, cfg := engineFixture(t, false, nil, nil)
+	engine, cfg := engineFixture(t, nil, nil)
 	project := cfg.Projects[0]
 	ctx := t.Context()
 	for _, id := range []string{"by-key", "by-email", "role", "unnamed", "closed", "failed", "syncing"} {
@@ -177,7 +182,7 @@ func TestSyncMissingSnapshots(t *testing.T) {
 }
 
 func TestSyncIdentityFailureStillResolvesTerminalCards(t *testing.T) {
-	engine, cfg := engineFixture(t, false, nil, nil)
+	engine, cfg := engineFixture(t, nil, nil)
 	project := cfg.Projects[0]
 	ctx := t.Context()
 	for _, id := range []string{"open", "closed"} {
@@ -205,7 +210,7 @@ func TestSyncIdentityFailureStillResolvesTerminalCards(t *testing.T) {
 }
 
 func TestSyncNeverDiscoversUnconfiguredSpaces(t *testing.T) {
-	engine, cfg := engineFixture(t, false, nil, nil)
+	engine, cfg := engineFixture(t, nil, nil)
 	engine.currentConfig = func() config.Config { return cfg }
 	cfg.Projects = nil
 	source := &syncSource{
@@ -223,7 +228,6 @@ func TestSyncNeverDiscoversUnconfiguredSpaces(t *testing.T) {
 		t.Fatalf("sync = %+v, %v, searches = %q, queries = %+v", summary, err, source.searches, source.queries)
 	}
 	cfg.Projects = []config.BugProjectConfig{{ID: "disabled", MeegleProjectKey: "c"}}
-	cfg.OnlyAssignedToMe = new(bool)
 	source.queries = nil
 	summary, err = engine.SyncMeegle(t.Context(), SyncRequest{}, source)
 	if err != nil || summary.Projects != 0 || len(source.searches) != 0 || len(source.queries) != 0 {
@@ -235,14 +239,14 @@ func TestSyncNeverDiscoversUnconfiguredSpaces(t *testing.T) {
 	source.queries = nil
 	summary, err = engine.SyncMeegle(t.Context(), SyncRequest{}, source)
 	if err != nil || summary.Projects != 1 || len(source.searches) != 0 || len(source.queries) != 1 ||
-		source.queries[0].StoryName != "Checkout" || source.queries[0].StoryFieldKey != "story" || !source.queries[0].OnlyAssignedToMe {
+		source.queries[0].StoryName != "Checkout" || source.queries[0].StoryFieldKey != "story" || source.queries[0].OnlyAssignedToMe || !source.queries[0].IncludeOperators {
 		t.Fatalf("configured sync = %+v, %v, queries = %+v", summary, err, source.queries)
 	}
 }
 
 func TestSyncSkipsHistoricalBugsAndQueuesReopenedAndOpenCards(t *testing.T) {
 	var classified []string
-	engine, cfg := engineFixture(t, false, classifyFunc(func(_ context.Context, _ config.BugProjectConfig, report boundary.Report) boundary.Result {
+	engine, cfg := engineFixture(t, classifyFunc(func(_ context.Context, _ config.BugProjectConfig, report boundary.Report) boundary.Result {
 		classified = append(classified, report.Title)
 		return frontendFinding()
 	}), nil)
@@ -274,9 +278,9 @@ func TestSyncSkipsHistoricalBugsAndQueuesReopenedAndOpenCards(t *testing.T) {
 	source := &syncSource{items: map[string][]meegle.Bug{project.MeegleProjectKey: {
 		{ID: "old", Title: "Never imported", StatusKey: "RESOLVED", LinkedStoryID: "42"},
 		{ID: "syncing", Title: "Changed upstream", StatusName: "已关闭"},
-		{ID: "resolved", Title: "Reopened", StatusKey: "REOPENED"},
-		{ID: "unclassified", Title: "Unclassified"},
-		{ID: "new", Title: "New bug", StatusKey: "OPEN", LinkedStoryID: "42"},
+		{CurrentStatusOperators: testOperators(), ID: "resolved", Title: "Reopened", StatusKey: "REOPENED"},
+		{CurrentStatusOperators: testOperators(), ID: "unclassified", Title: "Unclassified"},
+		{CurrentStatusOperators: testOperators(), ID: "new", Title: "New bug", StatusKey: "OPEN", LinkedStoryID: "42"},
 	}}}
 	summary, err := engine.SyncMeegle(t.Context(), SyncRequest{}, source)
 	if err != nil || summary.Created != 1 || summary.Updated != 2 || len(summary.Errors) != 0 {
@@ -328,7 +332,7 @@ func TestSyncResolvesListedAndReassignedBugs(t *testing.T) {
 	} {
 		for _, via := range []string{"MQL", "get"} {
 			t.Run(string(tc.column)+"/"+via, func(t *testing.T) {
-				engine, cfg := engineFixture(t, false, nil, nil)
+				engine, cfg := engineFixture(t, nil, nil)
 				project := cfg.Projects[0]
 				ref := meegle.WorkItemRef{ProjectKey: project.MeegleProjectKey, WorkItemID: "42"}
 				card := store.BugCard{
@@ -340,12 +344,12 @@ func TestSyncResolvesListedAndReassignedBugs(t *testing.T) {
 					t.Fatal(err)
 				}
 				reads := 0
-				source := &statusSource{status: func(ctx context.Context, item meegle.WorkItemRef) (string, string, error) {
+				source := &syncSource{snapshot: func(ctx context.Context, item meegle.WorkItemRef) (meegle.BugSnapshot, error) {
 					reads++
 					if _, ok := ctx.Deadline(); !ok || ctx.Err() != nil || item != ref {
 						t.Fatalf("unexpected status lookup: %+v, deadline = %t, err = %v", item, ok, ctx.Err())
 					}
-					return tc.key, tc.name, nil
+					return meegle.BugSnapshot{StatusKey: tc.key, StatusName: tc.name}, nil
 				}}
 				wantReads := 1
 				if via == "MQL" {
@@ -357,7 +361,7 @@ func TestSyncResolvesListedAndReassignedBugs(t *testing.T) {
 				req := SyncRequest{ProjectID: project.ID}
 				summary, err := engine.SyncMeegle(t.Context(), req, source)
 				if err != nil || len(summary.Errors) != 0 || summary.Created != 0 || summary.Updated != 1 ||
-					len(source.queries) != 1 || !source.queries[0].OnlyAssignedToMe || reads != wantReads {
+					len(source.queries) != 1 || source.queries[0].OnlyAssignedToMe || !source.queries[0].IncludeOperators || reads != wantReads {
 					t.Fatalf("sync = %+v, %v, reads = %d", summary, err, reads)
 				}
 				got := onlyCard(t, engine)
@@ -375,7 +379,7 @@ func TestSyncResolvesListedAndReassignedBugs(t *testing.T) {
 }
 
 func TestSyncReconcilesMissingCardsByProjectAndWorkItem(t *testing.T) {
-	engine, cfg := engineFixture(t, false, nil, nil)
+	engine, cfg := engineFixture(t, nil, nil)
 	project := cfg.Projects[0]
 	key := project.MeegleProjectKey
 	otherStory := project
@@ -398,12 +402,12 @@ func TestSyncReconcilesMissingCardsByProjectAndWorkItem(t *testing.T) {
 	open := meegle.WorkItemRef{ProjectKey: key, WorkItemID: "2"}
 
 	var reads []meegle.WorkItemRef
-	source := &statusSource{status: func(_ context.Context, item meegle.WorkItemRef) (string, string, error) {
+	source := &syncSource{snapshot: func(_ context.Context, item meegle.WorkItemRef) (meegle.BugSnapshot, error) {
 		reads = append(reads, item)
 		if item == open {
-			return "OPEN", "", nil
+			return meegle.BugSnapshot{StatusKey: "OPEN", StatusName: ""}, nil
 		}
-		return "CLOSED", "", nil
+		return meegle.BugSnapshot{StatusKey: "CLOSED", StatusName: ""}, nil
 	}}
 	source.byStory = map[string][]meegle.Bug{
 		project.MeegleStoryName:    {{ID: "1", Title: "seen", StatusKey: "OPEN"}},
@@ -426,7 +430,7 @@ func TestSyncReconcilesMissingCardsByProjectAndWorkItem(t *testing.T) {
 }
 
 func TestSyncMissingStatusFailureAndConcurrentResolution(t *testing.T) {
-	engine, cfg := engineFixture(t, false, nil, nil)
+	engine, cfg := engineFixture(t, nil, nil)
 	project := cfg.Projects[0]
 	for _, id := range []string{"failed", "claimed", "closed"} {
 		if err := engine.db.CreateBugCard(t.Context(), store.BugCard{
@@ -436,16 +440,16 @@ func TestSyncMissingStatusFailureAndConcurrentResolution(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	source := &statusSource{status: func(ctx context.Context, item meegle.WorkItemRef) (string, string, error) {
+	source := &syncSource{snapshot: func(ctx context.Context, item meegle.WorkItemRef) (meegle.BugSnapshot, error) {
 		switch item.WorkItemID {
 		case "failed":
-			return "", "", errors.New("lookup failed")
+			return meegle.BugSnapshot{}, errors.New("lookup failed")
 		case "claimed":
 			if err := engine.db.StartBugResolution(ctx, item.WorkItemID); err != nil {
 				t.Fatal(err)
 			}
 		}
-		return "RESOLVED", "", nil
+		return meegle.BugSnapshot{StatusKey: "RESOLVED", StatusName: ""}, nil
 	}}
 	summary, err := engine.SyncMeegle(t.Context(), SyncRequest{ProjectID: project.ID}, source)
 	if err != nil || summary.Updated != 1 || len(summary.Errors) != 1 || summary.Errors[0].ProjectID != project.ID ||
@@ -461,7 +465,7 @@ func TestSyncMissingStatusFailureAndConcurrentResolution(t *testing.T) {
 }
 
 func TestSyncClearsResolvedSyncFailedWhenUpstreamTerminal(t *testing.T) {
-	engine, cfg := engineFixture(t, false, nil, nil)
+	engine, cfg := engineFixture(t, nil, nil)
 	project := cfg.Projects[0]
 	for _, card := range []store.BugCard{
 		{
@@ -491,11 +495,11 @@ func TestSyncClearsResolvedSyncFailedWhenUpstreamTerminal(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	source := &statusSource{status: func(_ context.Context, item meegle.WorkItemRef) (string, string, error) {
+	source := &syncSource{snapshot: func(_ context.Context, item meegle.WorkItemRef) (meegle.BugSnapshot, error) {
 		if item.WorkItemID == "101" {
-			return "RESOLVED", "已解决", nil
+			return meegle.BugSnapshot{StatusKey: "RESOLVED", StatusName: "已解决"}, nil
 		}
-		return "OPEN", "", nil
+		return meegle.BugSnapshot{StatusKey: "OPEN", StatusName: ""}, nil
 	}}
 	summary, err := engine.SyncMeegle(t.Context(), SyncRequest{ProjectID: project.ID}, source)
 	if err != nil || len(summary.Errors) != 0 || summary.Updated != 1 {
@@ -516,7 +520,7 @@ func TestSyncClearsResolvedSyncFailedWhenUpstreamTerminal(t *testing.T) {
 func TestT3ThreadSync(t *testing.T) {
 	ctx := t.Context()
 	calls := 0
-	e, cfg := engineFixture(t, true, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
+	e, cfg := engineFixture(t, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
 		calls++
 		return frontendFinding()
 	}), nil)
@@ -573,7 +577,7 @@ func TestSyncMissingWorkItem(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			engine, cfg := engineFixture(t, false, nil, nil)
+			engine, cfg := engineFixture(t, nil, nil)
 			project := cfg.Projects[0]
 			for _, id := range []string{"42", "43"} {
 				if err := engine.db.CreateBugCard(ctx, store.BugCard{
@@ -584,12 +588,12 @@ func TestSyncMissingWorkItem(t *testing.T) {
 				}
 			}
 			reads := 0
-			source := &statusSource{status: func(_ context.Context, item meegle.WorkItemRef) (string, string, error) {
+			source := &syncSource{snapshot: func(_ context.Context, item meegle.WorkItemRef) (meegle.BugSnapshot, error) {
 				if item.WorkItemID == "43" {
-					return "RESOLVED", "", nil
+					return meegle.BugSnapshot{StatusKey: "RESOLVED", StatusName: ""}, nil
 				}
 				reads++
-				return "", "", errors.New(tc.message)
+				return meegle.BugSnapshot{}, errors.New(tc.message)
 			}}
 			req := SyncRequest{ProjectID: project.ID}
 			summary, err := engine.SyncMeegle(ctx, req, source)

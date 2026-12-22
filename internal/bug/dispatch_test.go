@@ -18,14 +18,14 @@ func TestDispatchVerifiesWorkspaceOverrideBeforeCreatingWork(t *testing.T) {
 	var requestedWorkspace string
 	worker := workStub{
 		create: func(_ context.Context, req jtaocli.CreateRequest) (jtaocli.WorkItem, error) {
-			if requestedWorkspace != req.Workspace || !strings.Contains(req.Objective, "branch_release") ||
+			if requestedWorkspace != req.Workspace || !strings.Contains(req.Objective, "merge_and_push") ||
 				!strings.Contains(req.Objective, "Check the keyboard flow") {
 				t.Fatalf("unexpected work create request: %+v", req)
 			}
 			return jtaocli.WorkItem{ID: req.ID, Title: req.Title, Status: "active"}, nil
 		},
 		run: func(_ context.Context, _, id string, opts jtaocli.SoloOptions) (jtaocli.SoloResult, error) {
-			if opts.BaseRef != "release/v2" || opts.DeliveryMode != config.DeliveryModeBranchRelease {
+			if opts.BaseRef != "release/v2" || opts.DeliveryMode != config.DeliveryModeMergeAndPush {
 				t.Errorf("Solo options = %+v", opts)
 			}
 			var result jtaocli.SoloResult
@@ -33,7 +33,7 @@ func TestDispatchVerifiesWorkspaceOverrideBeforeCreatingWork(t *testing.T) {
 			return result, nil
 		},
 	}
-	engine, cfg := engineFixture(t, false, classifyFunc(func(_ context.Context, project config.BugProjectConfig, _ boundary.Report) boundary.Result {
+	engine, cfg := engineFixture(t, classifyFunc(func(_ context.Context, project config.BugProjectConfig, _ boundary.Report) boundary.Result {
 		requestedWorkspace = project.WorkspaceRoot
 		return frontendFinding()
 	}), worker)
@@ -52,7 +52,7 @@ func TestDispatchVerifiesWorkspaceOverrideBeforeCreatingWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := engine.DispatchFix(t.Context(), DispatchRequest{
-		BugID: card.ID, WorkspaceRoot: override.WorkspaceRoot, DeliveryMode: config.DeliveryModeBranchRelease,
+		BugID: card.ID, WorkspaceRoot: override.WorkspaceRoot, DeliveryMode: config.DeliveryModeMergeAndPush,
 		ObjectiveOverride: "Check the keyboard flow",
 	})
 	if err != nil || got.ColumnStatus != store.ColumnFixing || got.WorkspaceRoot != canonical {
@@ -62,7 +62,7 @@ func TestDispatchVerifiesWorkspaceOverrideBeforeCreatingWork(t *testing.T) {
 }
 
 func TestDispatchRequiresLocalMappingForStory(t *testing.T) {
-	engine, cfg := engineFixture(t, false, nil, nil)
+	engine, cfg := engineFixture(t, nil, nil)
 	cfg.Projects[0].WorkspaceRoot = ""
 	cfg.Projects[0].MeegleStoryID = "42"
 	card := addCard(t, engine, cfg, store.ColumnTriaging)
@@ -110,7 +110,7 @@ func TestDispatchUsesMatchedRepoForCreationLinkAndSolo(t *testing.T) {
 				},
 			}
 			classified := 0
-			engine, cfg := engineFixture(t, false, classifyFunc(func(_ context.Context, p config.BugProjectConfig, report boundary.Report) boundary.Result {
+			engine, cfg := engineFixture(t, classifyFunc(func(_ context.Context, p config.BugProjectConfig, report boundary.Report) boundary.Result {
 				classified++
 				if tc.override && (p.WorkspaceRoot != root || p.TargetBranch != tc.branch || p.RepoRole != tc.repoRole ||
 					len(p.BoundRepos) != 0 || len(report.ImagePaths) != 1) {
@@ -164,7 +164,7 @@ func TestDispatchUsesMatchedRepoForCreationLinkAndSolo(t *testing.T) {
 }
 
 func TestDispatchRejectsUnsafeRepoBeforeVerification(t *testing.T) {
-	engine, cfg := engineFixture(t, false, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
+	engine, cfg := engineFixture(t, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
 		t.Fatal("classified an ineligible target")
 		return boundary.Result{}
 	}), nil)
@@ -199,7 +199,7 @@ func TestDispatchRejectsUnsafeRepoBeforeVerification(t *testing.T) {
 }
 
 func TestDispatchOverrideCannotRedirectVerifiedFix(t *testing.T) {
-	engine, cfg := engineFixture(t, false, nil, nil)
+	engine, cfg := engineFixture(t, nil, nil)
 	card := addCard(t, engine, cfg, store.ColumnTriaging)
 	target := t.TempDir()
 	cfg.Projects[0].BoundRepos = []config.BoundRepo{{WorkspaceRoot: target}}
@@ -226,7 +226,7 @@ func TestDispatchFailureIsRecordedWithoutLosingTheIMReport(t *testing.T) {
 			return jtaocli.WorkStatus{}, failure
 		},
 	}
-	engine, _ := engineFixture(t, true, nil, worker)
+	engine, _ := engineFixture(t, nil, worker)
 	if handled, err := engine.HandleInbound(t.Context(), groupMessage("om_bug", "The checkout button is broken")); !handled || err != nil {
 		t.Fatalf("handle inbound = %t, %v", handled, err)
 	}
@@ -251,7 +251,7 @@ func TestSoloFailureWithPendingMerge(t *testing.T) {
 			return status, nil
 		},
 	}
-	engine, cfg := engineFixture(t, false, nil, worker)
+	engine, cfg := engineFixture(t, nil, worker)
 	card := addCard(t, engine, cfg, store.ColumnFixing)
 	link := store.BugWorkItemLink{BugID: card.ID, WorkspacePath: card.WorkspaceRoot, WorkItemID: "fix-1", State: "running"}
 	if err := engine.db.CreateBugWorkItemLink(t.Context(), link); err != nil {

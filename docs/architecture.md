@@ -25,8 +25,7 @@ T3 Code's `JtaoBridgeRuntime` parses this line (matching the `jtao ui` pattern) 
   - `allowedChatIds` (`string[]`)
   - `channelMode` (`"lark_cli" | "sdk_ws"`)
   - `botEnabled` (`boolean`)
-  - `triageMode` always resolves to `"t3_thread"`. The bridge accepts missing, empty and retired `"codex_headless"` values on startup. `JTAO_BRIDGE_TRIAGE_MODE` no longer changes the mode.
-  - `autoDispatchFix` remains a boolean configuration field. The bridge queues reports for thread triage without launching Solo.
+  - The bridge queues personal reports for thread triage without launching Solo.
   - `projects` (`BugProjectConfig[]`)
 - **SDK credentials** (`0600`) are stored in `~/.jtao-bridge/credentials.json` (overridable via `JTAO_BRIDGE_CREDENTIALS`). A complete `LARK_APP_ID` and `LARK_APP_SECRET` environment pair takes precedence for the SDK adapter and health reporting.
 - **Database**: `~/.jtao-bridge/bridge.db` (overridable via `JTAO_BRIDGE_DB`)
@@ -71,7 +70,7 @@ All endpoints live under `/api/...` on `jtao-bridge` (proxied by T3 Code under `
 
 ### `GET /api/bugs/overview` and `GET /api/bugs/snapshot`
 
-Both routes return the same snapshot. Config responses and snapshots always include `"triageMode": "t3_thread"` so the t3code `JtaoBugTriageReactor` can process queued personal cards.
+Both routes return the same snapshot. The t3code `JtaoBugTriageReactor` processes queued personal cards.
 
 The `BugOverviewSnapshot` includes an optional `resolveFieldsByProject` map. Each key is a `meegleProjectKey` and each value is the cached array of field specs for `RESOLVED`. An empty array means the last lookup found no unfinished fields. A missing key means there is no usable cache entry.
 
@@ -81,7 +80,6 @@ Each card exposes `meegleStoryId`, `meegleStoryName` and the local mapping's `pr
 
 ```json
 {
-  "triageMode": "t3_thread",
   "generatedAt": "2026-12-10T14:00:00Z",
   "health": { "...": "..." },
   "counts": {
@@ -173,7 +171,7 @@ Each card exposes `meegleStoryId`, `meegleStoryName` and the local mapping's `pr
 Valid enums:
 - `sourceType`: `"lark_im" | "meegle" | "manual"`
 - `repoRole`: `"frontend" | "backend" | "fullstack"`
-- `deliveryMode`: `"merge_and_push" | "branch_release" | "local_only"`
+- `deliveryMode`: `"merge_and_push" | "local_only"`
 - `columnStatus`: `"triaging" | "fixing" | "needs_human" | "out_of_scope" | "pending_verify" | "resolved"`
 - `boundaryVerdict`: `"frontend_local" | "out_of_scope_backend" | "needs_human" | "unknown"`
 - `externalSyncStatus`: `"not_synced" | "syncing" | "synced" | "sync_failed"`
@@ -214,7 +212,7 @@ The T3 thread records findings through `bug_record_triage` or this endpoint. Sup
 Request: `{ "bugId": string, "workspaceRoot"?: string, "objectiveOverride"?: string, "deliveryMode"?: string }`
 Creates and launches a `jtao` Solo WorkItem via `jtao` CLI (`jtao work create` + `jtao solo run`), links it to the bug card, and transitions `columnStatus` to `"fixing"`.
 
-Manual binding and automatic discovery default an empty project `deliveryMode` to `merge_and_push`. Rebinding preserves explicit settings, including `branch_release` and `local_only`. A dispatch request can override the project mode for that fix.
+Manual binding and automatic discovery default an empty project `deliveryMode` to `merge_and_push`. Rebinding preserves explicit settings, including `local_only`. A dispatch request can override the project mode for that fix.
 
 By default, bug fix work items follow the normal `merge_and_push` delivery workflow. Once all linked work items pass their completion checks, the bug board moves the card to `pending_verify` for human review. The bridge resolves the issue in Meegle only after a human confirms the resolution.
 
@@ -274,12 +272,11 @@ The board uses this human-confirmed action from any open column. A resolved card
 5. Updates the card to `columnStatus = "resolved"`, records `resolutionReasonFinal` and `externalSyncStatus` (`"synced"` or `"sync_failed"` with `externalSyncError`).
 
 ### `GET /api/bugs/config` & `POST /api/bugs/config`
-Reads or updates `~/.jtao-bridge/config.json`, including `ownerOpenId`, `allowedChatIds`, `channelMode`, `projects`, `botEnabled`, `autoDispatchFix`, `repoResolverCommand` and `workspaceRoots`. Omitted fields in a POST keep their existing values. Older config files use the following defaults.
+Reads or updates `~/.jtao-bridge/config.json`, including `ownerOpenId`, `allowedChatIds`, `channelMode`, `projects`, `botEnabled`, `repoResolverCommand` and `workspaceRoots`. Omitted fields in a POST keep their existing values. Older config files use the following defaults.
 
 | Optional field | Default | Behavior |
 | --- | --- | --- |
 | `meeglePollIntervalMinutes` | `20` | `serve` waits this many minutes before the first sync and after each manual or scheduled sync. Accepts 0–1440. Set to 0 to disable automatic polling while keeping manual sync available. |
-| `onlyAssignedToMe` | `true` | Retained for configuration compatibility. Either value keeps other people’s issues read-only and includes multi-operator issues assigned to the signed-in user in the personal workflow. |
 | `groupChatMuted` | `true` | Ignores group reports and records the results of owner commands locally without replying in the group. |
 
 ### `POST /api/bugs/projects/archive`
@@ -312,7 +309,7 @@ The poll continues after the start request ends. On confirmation, the bridge sav
 
 ## 4. Thread triage and dispatch verification
 
-`t3_thread` is the sole triage mode. The bridge queues inbound bug reports and Meegle imports in SQLite. The t3code reactor uses snapshots to find eligible cards and runs the investigation in a T3 thread. The bridge stores the returned findings and thread links.
+The bridge queues inbound bug reports and Meegle imports in SQLite. The t3code reactor uses snapshots to find eligible cards and runs the investigation in a T3 thread. The bridge stores the returned findings and thread links.
 
 Explicit fix dispatch requires a mapped frontend workspace, a `frontend_local` verdict and evidence. When the request switches workspaces, the bridge uses `internal/boundary` to verify the new target independently. This dispatch safeguard can run read-only Codex verification scoped to the selected repository. Evidence from another checkout cannot authorize the switch.
 

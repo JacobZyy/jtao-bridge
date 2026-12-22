@@ -14,7 +14,7 @@ import (
 
 func storyEngine(t *testing.T, classifier BoundaryClassifier) (*Engine, *config.Config) {
 	t.Helper()
-	engine, cfg := engineFixture(t, false, classifier, nil)
+	engine, cfg := engineFixture(t, classifier, nil)
 	first, second := cfg.Projects[0], cfg.Projects[0]
 	first.ID, first.MeegleStoryID, first.MeegleStoryName, first.TargetBranch = "cart", "10", "Cart", "release/cart"
 	second.ID, second.MeegleStoryID, second.MeegleStoryName, second.TargetBranch = "checkout", "20", "Checkout", "release/checkout"
@@ -25,26 +25,31 @@ func storyEngine(t *testing.T, classifier BoundaryClassifier) (*Engine, *config.
 	return engine, &cfg
 }
 
+// A space-wide query includes bugs with missing or unmapped story IDs.
+func spaceQuery(key string) config.BugProjectConfig {
+	return config.BugProjectConfig{ID: "space", Name: "Space", Enabled: true, MeegleProjectKey: key}
+}
+
 func TestSyncUsesLinkedStoryAcrossOverlappingQueries(t *testing.T) {
 	ctx := t.Context()
 	engine, cfg := storyEngine(t, nil)
 	cart, checkout := cfg.Projects[0], cfg.Projects[1]
 	other := cart
 	other.ID, other.MeegleProjectKey, other.TargetBranch = "other", "elsewhere", "other-branch"
-	cfg.Projects = append(cfg.Projects, other)
+	cfg.Projects = append(cfg.Projects, other, spaceQuery(cart.MeegleProjectKey))
 	// Both story queries return the same rows. The same IDs also exist in a
 	// different space, and names can change or be missing upstream.
 	source := &syncSource{items: map[string][]meegle.Bug{
 		cart.MeegleProjectKey: {
-			{ID: "1", Title: "First", LinkedStoryID: "20", LinkedStoryName: "New checkout"},
-			{ID: "2", Title: "Second", LinkedStoryID: "10"},
-			{ID: "3", Title: "Unknown", LinkedStoryID: "30", LinkedStoryName: "Other story"},
-			{ID: "4", Title: "No link"},
+			{CurrentStatusOperators: testOperators(), ID: "1", Title: "First", LinkedStoryID: "20", LinkedStoryName: "New checkout"},
+			{CurrentStatusOperators: testOperators(), ID: "2", Title: "Second", LinkedStoryID: "10"},
+			{CurrentStatusOperators: testOperators(), ID: "3", Title: "Unknown", LinkedStoryID: "30", LinkedStoryName: "Other story"},
+			{CurrentStatusOperators: testOperators(), ID: "4", Title: "No link"},
 		},
-		other.MeegleProjectKey: {{ID: "2", Title: "Elsewhere", LinkedStoryID: "10"}},
+		other.MeegleProjectKey: {{CurrentStatusOperators: testOperators(), ID: "2", Title: "Elsewhere", LinkedStoryID: "10"}},
 	}}
 	summary, err := engine.SyncMeegle(ctx, SyncRequest{}, source)
-	if err != nil || len(summary.Errors) != 0 || summary.Created != 5 || summary.Unchanged != 0 || summary.Projects != 3 {
+	if err != nil || len(summary.Errors) != 0 || summary.Created != 5 || summary.Unchanged != 0 || summary.Projects != 4 {
 		t.Fatalf("sync = %+v, %v", summary, err)
 	}
 	check := func(key, workItem, projectID, storyID, storyName string) store.BugCard {
@@ -120,7 +125,8 @@ func TestInboundChatAttributionAndMeegleBackfill(t *testing.T) {
 			if err := engine.db.UpdateBugCard(ctx, card); err != nil {
 				t.Fatal(err)
 			}
-			source := &syncSource{items: map[string][]meegle.Bug{card.MeegleProjectKey: {{ID: "42", Title: "Upstream title"}}}}
+			cfg.Projects = append(cfg.Projects, spaceQuery(card.MeegleProjectKey))
+			source := &syncSource{items: map[string][]meegle.Bug{card.MeegleProjectKey: {{CurrentStatusOperators: testOperators(), ID: "42", Title: "Upstream title"}}}}
 			summary, err := engine.SyncMeegle(ctx, SyncRequest{}, source)
 			if err != nil || len(summary.Errors) != 0 {
 				t.Fatalf("chat fallback = %+v, %v", summary, err)
@@ -146,9 +152,10 @@ func TestInboundChatAttributionAndMeegleBackfill(t *testing.T) {
 
 func TestSyncPrefersLinkedRowOverIncompleteDuplicate(t *testing.T) {
 	engine, cfg := storyEngine(t, nil)
+	cfg.Projects[0] = spaceQuery(cfg.Projects[0].MeegleProjectKey)
 	source := &syncSource{byStory: map[string][]meegle.Bug{
-		"Cart":     {{ID: "1"}},
-		"Checkout": {{ID: "1", LinkedStoryID: "20", LinkedStoryName: "Checkout"}},
+		"":         {{CurrentStatusOperators: testOperators(), ID: "1"}},
+		"Checkout": {{CurrentStatusOperators: testOperators(), ID: "1", LinkedStoryID: "20", LinkedStoryName: "Checkout"}},
 	}}
 	for i := range 2 {
 		summary, err := engine.SyncMeegle(t.Context(), SyncRequest{}, source)
@@ -166,11 +173,11 @@ func TestSyncMapsUnmappedCardsAfterStoryAttribution(t *testing.T) {
 	ctx := t.Context()
 	engine, cfg := storyEngine(t, nil)
 	cart, checkout := cfg.Projects[0], cfg.Projects[1]
-	cfg.Projects = cfg.Projects[:1]
 	key := cart.MeegleProjectKey
+	cfg.Projects = []config.BugProjectConfig{cart, spaceQuery(key)}
 	source := &syncSource{items: map[string][]meegle.Bug{key: {
-		{ID: "1", Title: "Cart"},
-		{ID: "2", Title: "Checkout", LinkedStoryID: checkout.MeegleStoryID},
+		{CurrentStatusOperators: testOperators(), ID: "1", Title: "Cart"},
+		{CurrentStatusOperators: testOperators(), ID: "2", Title: "Checkout", LinkedStoryID: checkout.MeegleStoryID},
 	}}}
 	checkSync := func(created, updated, unchanged int) {
 		t.Helper()
@@ -189,7 +196,7 @@ func TestSyncMapsUnmappedCardsAfterStoryAttribution(t *testing.T) {
 		if item.LinkedStoryID != checkout.MeegleStoryID {
 			t.Fatalf("unexpected auto-bind for %+v", item)
 		}
-		cfg.Projects = []config.BugProjectConfig{cart, bound}
+		cfg.Projects = []config.BugProjectConfig{cart, bound, spaceQuery(key)}
 		return bound, nil
 	}
 	checkSync(0, 1, 1)
@@ -235,7 +242,7 @@ func TestSyncSkipsIneligibleStoryRetriage(t *testing.T) {
 		if err := engine.db.CreateBugCard(ctx, card); err != nil {
 			t.Fatal(err)
 		}
-		item := meegle.Bug{ID: card.ID, Title: card.ID, LinkedStoryID: cart.MeegleStoryID}
+		item := meegle.Bug{CurrentStatusOperators: testOperators(), ID: card.ID, Title: card.ID, LinkedStoryID: cart.MeegleStoryID}
 		switch card.ID {
 		case "resolved":
 			item.StatusKey = "CLOSED"
@@ -307,7 +314,7 @@ func TestSyncArchiveScopeAndSnapshotAttribution(t *testing.T) {
 	// reconcile another story in the same space.
 	cfg.Projects[0].WorkspaceRoot = ""
 	checkSync(archived.ID, 1, 1, 2, "omitted")
-	if source.queries[0].StoryName != archived.MeegleStoryName || !cfg.Projects[0].Archived {
+	if source.queries[0].StoryName != archived.MeegleStoryName || !cfg.Projects[0].Archived || !source.queries[0].OnlyAssignedToMe || source.queries[0].IncludeOperators {
 		t.Fatalf("explicit archived sync = %+v", source.queries)
 	}
 	cfg.Projects[0].Archived = false

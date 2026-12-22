@@ -15,7 +15,7 @@ import (
 func TestAssistOnlyDynamicScopeAndPromotion(t *testing.T) {
 	ctx := t.Context()
 	triages, dispatches := 0, 0
-	engine, cfg := engineFixture(t, true, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
+	engine, cfg := engineFixture(t, classifyFunc(func(context.Context, config.BugProjectConfig, boundary.Report) boundary.Result {
 		triages++
 		return frontendFinding()
 	}), workStub{

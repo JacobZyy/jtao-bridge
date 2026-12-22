@@ -33,7 +33,7 @@ func TestReconcileRequiresSuccessfulChecksForEveryLink(t *testing.T) {
 				}
 				return itemStatus(id, jtaocli.WorkDone, true), nil
 			}}
-			engine, cfg := engineFixture(t, false, nil, worker)
+			engine, cfg := engineFixture(t, nil, worker)
 			card := addCard(t, engine, cfg, store.ColumnFixing)
 			for _, id := range []string{"fix-a", "fix-b"} {
 				link := store.BugWorkItemLink{BugID: card.ID, WorkspacePath: card.WorkspaceRoot, WorkItemID: id, State: "running"}
@@ -56,7 +56,7 @@ func TestReconcileRequiresSuccessfulChecksForEveryLink(t *testing.T) {
 }
 
 func TestBackgroundReconcilerPublishesAndStops(t *testing.T) {
-	engine, cfg := engineFixture(t, false, nil, workStub{status: func(_ context.Context, _, id string) (jtaocli.WorkStatus, error) {
+	engine, cfg := engineFixture(t, nil, workStub{status: func(_ context.Context, _, id string) (jtaocli.WorkStatus, error) {
 		return itemStatus(id, jtaocli.WorkDone, true), nil
 	}})
 	card := addCard(t, engine, cfg, store.ColumnFixing)
@@ -109,7 +109,7 @@ func TestReconcileMergePendingSummary(t *testing.T) {
 		{"no details", nil, nil, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			engine, cfg := engineFixture(t, false, nil, workStub{status: func(_ context.Context, _, id string) (jtaocli.WorkStatus, error) {
+			engine, cfg := engineFixture(t, nil, workStub{status: func(_ context.Context, _, id string) (jtaocli.WorkStatus, error) {
 				status := itemStatus(id, jtaocli.WorkMergePending, true)
 				status.WorkItem.ConflictFiles = tc.conflicts
 				status.WorkItem.DirtyFiles = tc.dirty

@@ -14,13 +14,13 @@ import (
 func TestSyncDefaultsAndOverrides(t *testing.T) {
 	cfg, err := decodeConfig("config.json", []byte(`{"projects":[]}`))
 	if err != nil || cfg.PollIntervalMinutes() != 20 || cfg.PollInterval() != 20*time.Minute ||
-		!cfg.SyncOnlyAssignedToMe() || !cfg.IsGroupChatMuted() {
+		!cfg.IsGroupChatMuted() {
 		t.Fatalf("legacy config = %+v, %v", cfg, err)
 	}
-	const disabled = `{"meeglePollIntervalMinutes":0,"onlyAssignedToMe":false,"groupChatMuted":false}`
+	const disabled = `{"meeglePollIntervalMinutes":0,"groupChatMuted":false}`
 	cfg, err = decodeConfig("config.json", []byte(disabled))
 	if err != nil || cfg.PollIntervalMinutes() != 0 || cfg.PollInterval() != 0 ||
-		cfg.SyncOnlyAssignedToMe() || cfg.IsGroupChatMuted() {
+		cfg.IsGroupChatMuted() {
 		t.Fatalf("explicit overrides = %+v, %v", cfg, err)
 	}
 	for _, minutes := range []int{-1, 1, 1440, 1441} {
@@ -77,7 +77,6 @@ func TestLoadAndSave(t *testing.T) {
 	want.OwnerOpenID = "ou_owner"
 	want.AllowedChatIDs = []string{"oc_team"}
 	want.BotEnabled = true
-	want.AutoDispatchFix = true
 	want.Projects = []BugProjectConfig{testProject(filepath.Join(home, "repo"))}
 	want.RepoResolverCommand = []string{"resolve-repo", "--json"}
 	want.WorkspaceRoots = []string{home}
@@ -259,22 +258,5 @@ func assertLoaded(t *testing.T, want Config) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Load() = %#v, want %#v", got, want)
-	}
-}
-
-func TestEffectiveTriageMode(t *testing.T) {
-	for _, env := range []string{"", "codex_headless", "t3_thread", "invalid"} {
-		t.Setenv("JTAO_BRIDGE_TRIAGE_MODE", env)
-		for _, saved := range []string{`{}`, `{"triage_mode":"codex_headless"}`, `{"triageMode":""}`, `{"triageMode":"codex_headless"}`, `{"triageMode":"t3_thread"}`} {
-			cfg, err := decodeConfig("config.json", []byte(saved))
-			if err != nil || cfg.TriageMode != "t3_thread" || cfg.EffectiveTriageMode() != "t3_thread" {
-				t.Fatalf("env=%q saved=%s got %q, %v", env, saved, cfg.TriageMode, err)
-			}
-		}
-	}
-	cfg := Default()
-	cfg.TriageMode = "invalid"
-	if cfg.Validate() == nil {
-		t.Fatal("accepted invalid mode")
 	}
 }

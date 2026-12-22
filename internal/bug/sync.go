@@ -21,13 +21,6 @@ var ErrSyncProject = errors.New("enabled Meegle project not found")
 
 type MeegleBugs interface {
 	ListBugsWithOptions(ctx context.Context, opts meegle.ListBugsOptions) ([]meegle.Bug, error)
-}
-
-type bugStatusReader interface {
-	GetBugStatus(ctx context.Context, item meegle.WorkItemRef) (statusKey, statusName string, err error)
-}
-
-type bugSnapshotReader interface {
 	CurrentUser(ctx context.Context) (meegle.UserInfo, error)
 	GetBugSnapshot(ctx context.Context, projectKey, workItemID string) (meegle.BugSnapshot, error)
 }
@@ -78,9 +71,8 @@ func (s syncScope) includes(card store.BugCard, project config.BugProjectConfig)
 func (e *Engine) SyncMeegle(ctx context.Context, req SyncRequest, source MeegleBugs) (SyncSummary, error) {
 	cfg := e.currentConfig()
 	summary := SyncSummary{Errors: []SyncProjectError{}}
-	reader, _ := source.(userReader)
 	scope := syncScope{
-		identity: &syncIdentity{source: reader}, failed: make(map[string]bool), archivedSpaces: make(map[string]bool),
+		identity: &syncIdentity{source: source}, failed: make(map[string]bool), archivedSpaces: make(map[string]bool),
 		listed: make(map[string]map[string]*meegle.Bug),
 	}
 	var projects []config.BugProjectConfig
@@ -151,9 +143,7 @@ func (e *Engine) SyncMeegle(ctx context.Context, req SyncRequest, source MeegleB
 func (s syncScope) queryProject(ctx context.Context, project config.BugProjectConfig, source MeegleBugs) ([]*meegle.Bug, error) {
 	// The query deadline must not cut short per-card story binding.
 	queryCtx, cancel := context.WithTimeout(ctx, time.Minute)
-	// Legacy sources without an identity lookup and explicit archived syncs
-	// can only supply the upstream-filtered personal stream.
-	personalOnly := s.identity.source == nil || project.Archived
+	personalOnly := project.Archived
 	items, err := source.ListBugsWithOptions(queryCtx, meegle.ListBugsOptions{
 		ProjectKey: project.MeegleProjectKey, SimpleName: project.MeegleSimpleName, WorkItemType: project.MeegleBugType,
 		StoryFieldKey: project.MeegleStoryFieldKey, StoryID: project.MeegleStoryID, StoryName: project.MeegleStoryName,
@@ -217,7 +207,7 @@ func (e *Engine) syncMeegleBug(ctx context.Context, project config.BugProjectCon
 
 	var assist bool
 	var names []string
-	if scope.identity.source != nil && !project.Archived {
+	if !project.Archived {
 		if len(item.CurrentStatusOperators) == 0 {
 			return nil
 		}
@@ -273,12 +263,6 @@ func (e *Engine) syncMeegleBug(ctx context.Context, project config.BugProjectCon
 // A card can disappear from an assigned-to-me query on either resolution
 // or reassignment. A terminal status takes precedence over operator changes.
 func (e *Engine) reconcileMissingBugs(ctx context.Context, source MeegleBugs, scope syncScope, projects []config.BugProjectConfig, summary *SyncSummary) error {
-	status, _ := source.(bugStatusReader)
-	snapshots, _ := source.(bugSnapshotReader)
-
-	if status == nil && snapshots == nil {
-		return nil
-	}
 	cards, err := e.db.ListBugCards(ctx)
 	if err != nil {
 		return err
@@ -302,13 +286,8 @@ func (e *Engine) reconcileMissingBugs(ctx context.Context, source MeegleBugs, sc
 			continue
 		}
 		ref := meegle.WorkItemRef{ProjectKey: card.MeegleProjectKey, WorkItemID: card.MeegleWorkItemID}
-		var snapshot meegle.BugSnapshot
 		readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		if snapshots != nil {
-			snapshot, err = snapshots.GetBugSnapshot(readCtx, ref.ProjectKey, ref.WorkItemID)
-		} else {
-			snapshot.StatusKey, snapshot.StatusName, err = status.GetBugStatus(readCtx, ref)
-		}
+		snapshot, err := source.GetBugSnapshot(readCtx, ref.ProjectKey, ref.WorkItemID)
 		cancel()
 		if meegle.IsWorkItemNotFound(err) {
 			err = e.resolveMissingWorkItem(ctx, card.ID, summary)

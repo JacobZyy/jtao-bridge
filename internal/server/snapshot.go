@@ -117,7 +117,6 @@ type BugCounts struct {
 }
 
 type BugOverviewSnapshot struct {
-	TriageMode             config.TriageMode                    `json:"triageMode"`
 	GeneratedAt            time.Time                            `json:"generatedAt"`
 	Health                 Health                               `json:"health"`
 	Counts                 BugCounts                            `json:"counts"`
@@ -175,7 +174,7 @@ func (b *Bridge) Overview(ctx context.Context) (BugOverviewSnapshot, error) {
 		}
 	}
 	return BugOverviewSnapshot{
-		TriageMode: b.currentConfig().EffectiveTriageMode(), GeneratedAt: time.Now().UTC(), Health: b.healthSnapshot(ctx), Counts: counts, Projects: b.ListProjects(), Cards: cards,
+		GeneratedAt: time.Now().UTC(), Health: b.healthSnapshot(ctx), Counts: counts, Projects: b.ListProjects(), Cards: cards,
 		ResolveFieldsByProject: byProject,
 	}, nil
 }
@@ -239,10 +238,8 @@ func (b *Bridge) CardWithLinks(ctx context.Context, card store.BugCard) (store.B
 }
 
 func wireConfig(cfg config.Config) config.Config {
-	minutes, onlyMine, muted := cfg.PollIntervalMinutes(), cfg.SyncOnlyAssignedToMe(), cfg.IsGroupChatMuted()
-	cfg.TriageMode = cfg.EffectiveTriageMode()
+	minutes, muted := cfg.PollIntervalMinutes(), cfg.IsGroupChatMuted()
 	cfg.MeeglePollIntervalMinutes = &minutes
-	cfg.OnlyAssignedToMe = &onlyMine
 	cfg.GroupChatMuted = &muted
 	cfg.AllowedChatIDs = append([]string{}, cfg.AllowedChatIDs...)
 	cfg.RepoResolverCommand = append([]string{}, cfg.RepoResolverCommand...)

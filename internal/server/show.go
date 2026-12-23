@@ -106,6 +106,15 @@ func (result BugContext) Text() string {
 	if result.Card.Description != "" {
 		fmt.Fprintln(&out, result.Card.Description)
 	}
+	card := result.Card
+	for _, field := range []struct{ label, value string }{
+		{"rootCauseDraft", card.RootCauseDraft}, {"solutionDraft", card.SolutionDraft}, {"verifyGuide", card.VerifyGuide},
+		{"rootCauseFinal", card.RootCauseFinal}, {"solutionFinal", card.SolutionFinal}, {"Legacy resolution", card.ResolutionReasonFinal},
+	} {
+		if field.value != "" {
+			fmt.Fprintln(&out, field.label+":", field.value)
+		}
+	}
 	if project := result.Project; project != nil {
 		fmt.Fprintln(&out, "Project:", describeProject(*project))
 		if project.StoryWorkspaceRoot != "" {

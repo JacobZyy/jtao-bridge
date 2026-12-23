@@ -17,6 +17,8 @@ type RecordTriageResultRequest struct {
 	DecisionQuestions []string               `json:"decisionQuestions,omitempty"`
 	MatchedRepos      []store.BugMatchedRepo `json:"matchedRepos,omitempty"`
 	HandoffDraft      string                 `json:"handoffDraft,omitempty"`
+	RootCauseDraft    string                 `json:"rootCauseDraft,omitempty"`
+	SolutionDraft     string                 `json:"solutionDraft,omitempty"`
 	ColumnStatus      store.ColumnStatus     `json:"columnStatus,omitempty"`
 }
 
@@ -47,7 +49,7 @@ func (e *Engine) RecordTriageResult(ctx context.Context, req RecordTriageResultR
 	}
 	switch req.ColumnStatus {
 	case "":
-	case store.ColumnTriaging, store.ColumnFixing, store.ColumnNeedsHuman, store.ColumnPendingVerify, store.ColumnOutOfScope, store.ColumnResolved:
+	case store.ColumnTriaging, store.ColumnFixing, store.ColumnNeedsHuman, store.ColumnPendingVerify, store.ColumnOutOfScope:
 		column = req.ColumnStatus
 	default:
 		return card, fmt.Errorf("%w: invalid columnStatus %q", ErrInvalidTransition, req.ColumnStatus)
@@ -55,5 +57,6 @@ func (e *Engine) RecordTriageResult(ctx context.Context, req RecordTriageResultR
 	return e.db.RecordBugTriage(ctx, store.BugCard{
 		ID: id, BoundaryVerdict: req.BoundaryVerdict, ColumnStatus: column, TriageSummary: req.TriageSummary, BoundaryReason: req.BoundaryReason,
 		EvidenceRefs: req.EvidenceRefs, DecisionQuestions: req.DecisionQuestions, MatchedRepos: req.MatchedRepos, HandoffDraft: req.HandoffDraft,
+		RootCauseDraft: strings.TrimSpace(req.RootCauseDraft), SolutionDraft: strings.TrimSpace(req.SolutionDraft),
 	}, req.ColumnStatus != "")
 }

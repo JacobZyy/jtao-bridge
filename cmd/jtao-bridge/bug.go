@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/JacobZyy/jtao-bridge/internal/bug"
+	"github.com/JacobZyy/jtao-bridge/internal/channel/meegle"
 	"github.com/JacobZyy/jtao-bridge/internal/gateway"
 	"github.com/JacobZyy/jtao-bridge/internal/server"
 	"github.com/JacobZyy/jtao-bridge/internal/store"
@@ -107,6 +109,7 @@ func newShowCommand() *cobra.Command {
 func newResolveCommand() *cobra.Command {
 	var req bug.ResolveRequest
 	var yes bool
+	var fields []string
 	cmd := &cobra.Command{
 		Use: "resolve BUG_ID", Short: "Resolve a bug and sync its confirmed resolution", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -115,11 +118,20 @@ func newResolveCommand() *cobra.Command {
 			}
 			return withBridge(func(cmd *cobra.Command, args []string, bridge *server.Bridge) error {
 				req.BugID = args[0]
+				for _, field := range fields {
+					key, value, ok := strings.Cut(field, "=")
+					if !ok {
+						return errors.New("--field requires KEY=VALUE")
+					}
+					req.Fields = append(req.Fields, meegle.FieldUpdate{FieldKey: key, FieldValue: value})
+				}
 				return resolve(cmd, bridge, req, yes)
 			})(cmd, args)
 		},
 	}
-	cmd.Flags().StringVar(&req.ResolutionReason, "reason", "", "Confirmed resolution reason")
+	cmd.Flags().StringVar(&req.RootCause, "root-cause", "", "Confirmed root cause")
+	cmd.Flags().StringVar(&req.Solution, "solution", "", "Confirmed solution")
+	cmd.Flags().StringArrayVar(&fields, "field", nil, "Additional required KEY=VALUE (repeatable)")
 	cmd.Flags().StringVar(&req.TransitionID, "transition-id", "", "Meegle transition ID or node:<ID>")
 	cmd.Flags().BoolVar(&req.ReplyInChat, "reply-in-chat", false, "Reply to the original Feishu message")
 	cmd.Flags().BoolVar(&yes, "yes", false, "Confirm the resolution and its external writes")
@@ -192,6 +204,8 @@ func newRecordTriageCommand() *cobra.Command {
 	f.StringArrayVar(&req.DecisionQuestions, "question", nil, "Decision question (repeatable)")
 	f.StringArrayVar(&req.EvidenceRefs, "evidence", nil, "Evidence reference (repeatable)")
 	f.StringArrayVar(&repos, "repo", nil, "Repository name (repeatable)")
+	f.StringVar(&req.RootCauseDraft, "root-cause-draft", "", "Root cause draft")
+	f.StringVar(&req.SolutionDraft, "solution-draft", "", "Solution draft")
 	f.StringVar(&req.HandoffDraft, "handoff", "", "Handoff draft")
 	f.StringVar(&column, "column", "", "Explicit board column")
 	f.StringVar(&path, "json", "", "JSON file or - for stdin, supplied fields override flags")

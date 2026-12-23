@@ -82,10 +82,10 @@ func bugToolSession(t *testing.T) (*sdk.ClientSession, store.BugCard) {
 	return session, card
 }
 
-func TestBugSyncReturnsNestedResolveFields(t *testing.T) {
+func TestBugSyncReturnsProjectResolveFields(t *testing.T) {
 	ctx := t.Context()
 	db, session := testSession(t)
-	const fields = `[{"fieldKey":"category","options":[{"id":"ui","label":"UI","children":[{"id":"layout","label":"Layout","children":[]}]}]}]`
+	const fields = `[{"fieldKey":"solution","fieldType":"multi-text","options":[]},{"fieldKey":"root_cause","fieldType":"multi-text","options":[]}]`
 	if err := db.UpsertResolveFieldsCache(ctx, "web", "RESOLVED", []byte(fields)); err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestBugSyncReturnsNestedResolveFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	specs := got.Snapshot.ResolveFieldsByProject["web"]
-	if len(specs) != 1 || len(specs[0].Options) != 1 || len(specs[0].Options[0].Children) != 1 || specs[0].Options[0].Children[0].ID != "layout" {
+	if len(specs) != 2 || specs[0].FieldKey != "root_cause" || specs[1].FieldKey != "solution" {
 		t.Fatalf("bug_sync snapshot = %s", data)
 	}
 }
@@ -192,8 +192,12 @@ func TestBugLinkWorkItem(t *testing.T) {
 
 func TestBugRecordTriage(t *testing.T) {
 	session, card := bugToolSession(t)
-	got := callBugTool[store.BugCardWithLinks](t, session, "bug_record_triage", map[string]any{"bugId": card.ID, "boundaryVerdict": "out_of_scope_backend", "triageSummary": "API", "matchedRepos": []map[string]string{{"name": "service"}}})
-	if got.ColumnStatus != store.ColumnOutOfScope || got.TriageSummary != "API" || len(got.MatchedRepos) != 1 || got.MatchedRepos[0].Name != "service" {
+	invalid, err := session.CallTool(t.Context(), &sdk.CallToolParams{Name: "bug_record_triage", Arguments: map[string]any{"bugId": card.ID, "boundaryVerdict": "needs_human", "columnStatus": "resolved"}})
+	if err == nil && !invalid.IsError {
+		t.Fatal("MCP accepted resolved column")
+	}
+	got := callBugTool[store.BugCardWithLinks](t, session, "bug_record_triage", map[string]any{"bugId": card.ID, "boundaryVerdict": "out_of_scope_backend", "rootCauseDraft": "cause", "solutionDraft": "fix", "triageSummary": "API", "matchedRepos": []map[string]string{{"name": "service"}}})
+	if got.ColumnStatus != store.ColumnOutOfScope || got.RootCauseDraft != "cause" || got.SolutionDraft != "fix" || got.TriageSummary != "API" || len(got.MatchedRepos) != 1 || got.MatchedRepos[0].Name != "service" {
 		t.Fatalf("%+v", got)
 	}
 }

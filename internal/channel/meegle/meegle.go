@@ -253,9 +253,24 @@ func (c *Client) Transition(ctx context.Context, approval *gateway.HumanApproval
 	return err
 }
 
+func ValidateFieldUpdates(fields []FieldUpdate) error {
+	seen := make(map[string]bool, len(fields))
+	for _, field := range fields {
+		key := strings.TrimSpace(field.FieldKey)
+		if key == "" || seen[key] || strings.TrimSpace(field.FieldValue) == "" {
+			return fmt.Errorf("invalid or duplicate field %q", key)
+		}
+		seen[key] = true
+	}
+	return nil
+}
+
 func (c *Client) Update(ctx context.Context, approval *gateway.HumanApprovalToken, item WorkItemRef, fields []FieldUpdate) error {
 	if len(fields) == 0 {
 		return errors.New("Meegle work item update requires fields")
+	}
+	if err := ValidateFieldUpdates(fields); err != nil {
+		return err
 	}
 	if err := approval.AuthorizeMeegleUpdate(item.ProjectKey, item.WorkItemID); err != nil {
 		return err

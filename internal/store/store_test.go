@@ -132,19 +132,18 @@ func TestBugProjectCRUD(t *testing.T) {
 	s := openTestStore(t, filepath.Join(t.TempDir(), "bridge.db"))
 	ctx := t.Context()
 	want := config.BugProjectConfig{
-		ID:                    "project-1",
-		Name:                  "Frontend workspace",
-		MeegleProjectKey:      "project_key",
-		FeishuChatIDs:         []string{"oc_team", "oc_other"},
-		WorkspaceRoot:         t.TempDir(),
-		RepoRole:              config.RepoRoleFrontend,
-		OwnedPaths:            []string{"src/", "apps/web/"},
-		APIClientPaths:        []string{"src/api/"},
-		DeliveryMode:          config.DeliveryModeMergeAndPush,
-		MeegleBugType:         "issue",
-		MeegleResolveFieldKey: "resolution_reason",
-		MeegleRoleHints:       []string{"Web"},
-		Enabled:               true,
+		ID:               "project-1",
+		Name:             "Frontend workspace",
+		MeegleProjectKey: "project_key",
+		FeishuChatIDs:    []string{"oc_team", "oc_other"},
+		WorkspaceRoot:    t.TempDir(),
+		RepoRole:         config.RepoRoleFrontend,
+		OwnedPaths:       []string{"src/", "apps/web/"},
+		APIClientPaths:   []string{"src/api/"},
+		DeliveryMode:     config.DeliveryModeMergeAndPush,
+		MeegleBugType:    "issue",
+		MeegleRoleHints:  []string{"Web"},
+		Enabled:          true,
 	}
 	requireNoError(t, s.CreateBugProject(ctx, want))
 	got, err := s.GetBugProject(ctx, want.ID)
@@ -172,36 +171,37 @@ func TestBugCardCRUD(t *testing.T) {
 	s := openTestStore(t, filepath.Join(t.TempDir(), "bridge.db"))
 	ctx := t.Context()
 	want := BugCard{
-		ID:                    "bug-1",
-		SourceType:            SourceLarkIM,
-		SourceChatID:          "oc_team",
-		SourceMessageID:       "om_report",
-		MeegleProjectKey:      "project_key",
-		MeegleStoryID:         "42",
-		MeegleStoryName:       "Checkout",
-		ProjectID:             "checkout",
-		MeegleWorkItemID:      "123456",
-		MeegleURL:             "https://example.com/bugs/123456",
-		Title:                 "'Save' button doesn't align",
-		Description:           "The button wraps on narrow screens",
-		Reporter:              "ou_reporter",
-		CurrentOperatorNames:  []string{"Alex"},
-		ColumnStatus:          ColumnFixing,
-		BoundaryVerdict:       BoundaryFrontendLocal,
-		BoundaryReason:        "Button styles are local",
-		TriageSummary:         "Check responsive layout",
-		EvidenceRefs:          []string{"file:src/App.tsx:42"},
-		HandoffDraft:          "Ask the UI owner",
-		DecisionQuestions:     []string{"Which browser?"},
-		VerifyGuide:           "Open the form on mobile",
-		ResolutionReasonDraft: "Updated CSS",
-		ResolutionReasonFinal: "Fixed button alignment",
-		ExternalSyncStatus:    SyncInProgress,
-		ExternalSyncError:     "Previous request timed out",
-		WorkspaceRoot:         t.TempDir(),
-		MatchedRepos:          []BugMatchedRepo{},
-		CreatedAt:             time.Unix(1_700_000_000, 987_654_321).UTC(),
-		UpdatedAt:             time.Unix(1_700_000_002, 0).UTC(),
+		ID:                   "bug-1",
+		SourceType:           SourceLarkIM,
+		SourceChatID:         "oc_team",
+		SourceMessageID:      "om_report",
+		MeegleProjectKey:     "project_key",
+		MeegleStoryID:        "42",
+		MeegleStoryName:      "Checkout",
+		ProjectID:            "checkout",
+		MeegleWorkItemID:     "123456",
+		MeegleURL:            "https://example.com/bugs/123456",
+		Title:                "'Save' button doesn't align",
+		Description:          "The button wraps on narrow screens",
+		Reporter:             "ou_reporter",
+		CurrentOperatorNames: []string{"Alex"},
+		ColumnStatus:         ColumnFixing,
+		BoundaryVerdict:      BoundaryFrontendLocal,
+		BoundaryReason:       "Button styles are local",
+		TriageSummary:        "Check responsive layout",
+		EvidenceRefs:         []string{"file:src/App.tsx:42"},
+		HandoffDraft:         "Ask the UI owner",
+		DecisionQuestions:    []string{"Which browser?"},
+		VerifyGuide:          "Open the form on mobile",
+		RootCauseDraft:       "Styles", RootCauseFinal: "Mobile override",
+		SolutionDraft:      "Updated CSS",
+		SolutionFinal:      "Fixed button alignment",
+		ExternalSyncStatus: SyncInProgress,
+		ExternalSyncError:  "Previous request timed out",
+		WorkspaceRoot:      t.TempDir(),
+		MatchedRepos:       []BugMatchedRepo{},
+		CreatedAt:          time.Unix(1_700_000_000, 987_654_321).UTC(),
+		UpdatedAt:          time.Unix(1_700_000_002, 0).UTC(),
 	}
 	requireNoError(t, s.CreateBugCard(ctx, want))
 	got, err := s.GetBugCard(ctx, want.ID)
@@ -390,5 +390,38 @@ func assertEqual(t *testing.T, got, want any) {
 	t.Helper()
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %#v, want %#v", got, want)
+	}
+}
+
+func TestMigrateSplitResolution(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "old.db")
+	s := openTestStore(t, path)
+	requireNoError(t, s.CreateBugCard(ctx, BugCard{ID: "old", SourceType: SourceManual, ColumnStatus: ColumnResolved}))
+	_, err := s.db.ExecContext(ctx, `
+	UPDATE bug_cards SET resolution_reason_final='combined', resolution_reason_draft='old draft';
+	ALTER TABLE bug_cards DROP COLUMN root_cause_draft;
+	ALTER TABLE bug_cards DROP COLUMN solution_draft;
+	ALTER TABLE bug_cards DROP COLUMN root_cause_final;
+	ALTER TABLE bug_cards DROP COLUMN solution_final;
+	ALTER TABLE bug_projects ADD COLUMN meegle_resolve_field_key TEXT NOT NULL DEFAULT 'obsolete';
+	INSERT INTO meegle_resolve_field_cache(meegle_project_key,target_state_key,fields_json,updated_at)
+	VALUES ('web','RESOLVED','[{"fieldKey":"field_3329ac"}]',CURRENT_TIMESTAMP);`)
+	requireNoError(t, err)
+	requireNoError(t, s.Close())
+	for range 2 {
+		s = openTestStore(t, path)
+		card, err := s.GetBugCard(ctx, "old")
+		requireNoError(t, err)
+		if card.ResolutionReasonFinal != "combined" || card.RootCauseDraft != "" || card.SolutionDraft != "" || card.RootCauseFinal != "" || card.SolutionFinal != "" {
+			t.Fatalf("migrated %+v", card)
+		}
+		if _, err := s.GetResolveFieldsCache(ctx, "web", "RESOLVED"); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("stale cache hit: %v", err)
+		}
+		all, err := s.ListResolveFieldsCache(ctx, "RESOLVED")
+		requireNoError(t, err)
+		assertEqual(t, len(all), 0)
+		requireNoError(t, s.Close())
 	}
 }

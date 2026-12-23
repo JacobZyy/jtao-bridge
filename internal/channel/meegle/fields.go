@@ -3,7 +3,9 @@ package meegle
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -166,4 +168,90 @@ func (c *Client) fetchIssueMetadata(ctx context.Context, projectKey string, keys
 		}
 		req.PageNum++
 	}
+}
+
+// ResolveTextFields identifies the two confirmed values independently of form order.
+type ResolveTextFields struct {
+	RootCause, Solution ResolveFieldSpec
+}
+
+var (
+	ErrMissingResolveTextFields = errors.New("rootCause and solution multi-text fields required")
+	causeLabel                  = regexp.MustCompile(`(?i)原因|(^|[^a-z])root[ _-]*cause([^a-z]|$)`)
+	solutionLabel               = regexp.MustCompile(`(?i)方案|(^|[^a-z])solution([^a-z]|$)`)
+)
+
+func IdentifyResolveTextFields(fields []ResolveFieldSpec) (ResolveTextFields, error) {
+	var pair ResolveTextFields
+	for _, field := range fields {
+		if field.FieldType != "multi-text" || field.FieldKey == "" {
+			continue
+		}
+		name := field.FieldName + " " + field.FieldKey
+		cause := causeLabel.MatchString(name)
+		solution := solutionLabel.MatchString(name)
+		if !cause && !solution {
+			continue
+		}
+		dest := &pair.RootCause
+		if solution {
+			dest = &pair.Solution
+		}
+		if cause && solution || dest.FieldKey != "" {
+			return pair, fmt.Errorf("ambiguous resolution text field %q", field.FieldKey)
+		}
+		*dest = field
+	}
+	if pair.RootCause.FieldKey == "" || pair.Solution.FieldKey == "" {
+		return pair, ErrMissingResolveTextFields
+	}
+	if pair.RootCause.FieldKey == pair.Solution.FieldKey {
+		return pair, fmt.Errorf("distinct rootCause and solution multi-text fields required")
+	}
+	return pair, nil
+}
+
+// ProjectResolveTextFields reads the complete project schema, including fields
+// already filled on this issue. Only this pair is shared between cards.
+func (c *Client) ProjectResolveTextFields(ctx context.Context, project string) (ResolveTextFields, error) {
+	meta, err := c.fetchIssueMetadata(ctx, project, nil)
+	if err != nil {
+		return ResolveTextFields{}, err
+	}
+	var fields []ResolveFieldSpec
+	for _, m := range meta {
+		fields = append(fields, ResolveFieldSpec{FieldKey: m.Key, FieldName: m.Name, FieldType: m.Type, Required: true, Options: []FieldOption{}})
+	}
+	return IdentifyResolveTextFields(fields)
+}
+
+func (p ResolveTextFields) WithUnfinished(fields []ResolveFieldSpec) []ResolveFieldSpec {
+	var extra []ResolveFieldSpec
+	for _, f := range fields {
+		switch f.FieldKey {
+		case p.RootCause.FieldKey:
+			p.RootCause.CurrentValue = f.CurrentValue
+		case p.Solution.FieldKey:
+			p.Solution.CurrentValue = f.CurrentValue
+		default:
+			extra = append(extra, f)
+		}
+	}
+	return append([]ResolveFieldSpec{p.RootCause, p.Solution}, extra...)
+}
+
+func (f ResolveFieldSpec) Accepts(value string) bool {
+	if len(f.Options) == 0 {
+		return true
+	}
+	var contains func([]FieldOption) bool
+	contains = func(options []FieldOption) bool {
+		for _, option := range options {
+			if option.ID == value || contains(option.Children) {
+				return true
+			}
+		}
+		return false
+	}
+	return contains(f.Options)
 }

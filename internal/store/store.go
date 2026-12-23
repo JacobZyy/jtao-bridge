@@ -142,6 +142,10 @@ func initialize(ctx context.Context, db *sql.DB) error {
 	// CREATE TABLE IF NOT EXISTS leaves existing tables untouched. Check each
 	// column independently so older and partially upgraded boards both work.
 	for _, column := range []struct{ table, name, definition string }{
+		{"bug_cards", "root_cause_draft", "TEXT NOT NULL DEFAULT ''"},
+		{"bug_cards", "solution_draft", "TEXT NOT NULL DEFAULT ''"},
+		{"bug_cards", "root_cause_final", "TEXT NOT NULL DEFAULT ''"},
+		{"bug_cards", "solution_final", "TEXT NOT NULL DEFAULT ''"},
 		{"bug_cards", "meegle_story_id", "TEXT NOT NULL DEFAULT ''"},
 		{"bug_cards", "meegle_story_name", "TEXT NOT NULL DEFAULT ''"},
 		{"bug_cards", "project_id", "TEXT NOT NULL DEFAULT ''"},
@@ -160,6 +164,15 @@ func initialize(ctx context.Context, db *sql.DB) error {
 			if _, err := tx.ExecContext(ctx, stmt); err != nil {
 				return fmt.Errorf("add %s.%s: %w", column.table, column.name, err)
 			}
+		}
+	}
+	var legacy bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('bug_projects') WHERE name='meegle_resolve_field_key')`).Scan(&legacy); err != nil {
+		return err
+	}
+	if legacy {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE bug_projects DROP COLUMN meegle_resolve_field_key`); err != nil {
+			return err
 		}
 	}
 	return tx.Commit()

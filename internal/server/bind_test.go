@@ -461,7 +461,7 @@ func TestBindProjectUpsertsStoryAndChat(t *testing.T) {
 	b := bridgeFixture(t)
 	b.meegle = bindMeegle(t)
 	post(t, b, "/api/bugs/config", `{"projects":[{"id":"web","name":"Previous name","meegleProjectKey":"frontend",
-		"feishuChatIds":["oc_team"],"repoRole":"frontend","deliveryMode":"local_only","meegleResolveFieldKey":"resolution_reason",
+		"feishuChatIds":["oc_team"],"repoRole":"frontend","deliveryMode":"local_only",
 		"ownedPaths":["src"],"apiClientPaths":["src/client"],"enabled":true}]}`, http.StatusOK)
 	frontend := t.TempDir()
 	inputFile := repoResolverFixture(t, b,
@@ -476,7 +476,7 @@ func TestBindProjectUpsertsStoryAndChat(t *testing.T) {
 	p := first.Project
 	if p.ID != "web" || p.Name != "Product" || p.MeegleStoryName != "Checkout story" || p.MeegleStoryURL != checkoutStoryURL ||
 		p.WorkspaceRoot != frontend || p.TargetBranch != "release/42" || p.RepoRole != config.RepoRoleFullstack ||
-		p.MeegleBugType != "issue" || p.DeliveryMode != config.DeliveryModeLocalOnly || p.MeegleResolveFieldKey != "resolution_reason" ||
+		p.MeegleBugType != "issue" || p.DeliveryMode != config.DeliveryModeLocalOnly ||
 		!slices.Equal(p.OwnedPaths, []string{"src"}) || !slices.Equal(p.APIClientPaths, []string{"src/client"}) ||
 		len(p.BoundRepos) != 3 || p.BoundRepos[1].WorkspaceRoot != "" || p.BoundRepos[1].State != "remote" {
 		t.Fatalf("bound project = %+v", p)

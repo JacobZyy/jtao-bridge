@@ -148,7 +148,7 @@ func TestUpstreamReassignment(t *testing.T) {
 	card := BugCard{
 		ID: "bug", SourceType: SourceMeegle, ColumnStatus: ColumnFixing, BoundaryVerdict: BoundaryFrontendLocal,
 		BoundaryReason: "local finding", ExternalSyncStatus: SyncFailed, ExternalSyncError: "stale",
-		ResolutionReasonDraft: "draft", WorkspaceRoot: "/workspace",
+		SolutionDraft: "draft", WorkspaceRoot: "/workspace",
 	}
 	requireNoError(t, s.CreateBugCard(ctx, card))
 	changed, err := s.MarkBugReassignedFromUpstream(ctx, card.ID, "  已转派给 Alex\n")
@@ -181,7 +181,7 @@ func TestUpstreamReassignment(t *testing.T) {
 	assertEqual(t, got.BoundaryVerdict, BoundaryUnknown)
 	assertEqual(t, got.BoundaryReason, "")
 	assertEqual(t, got.ExternalSyncStatus, SyncNotSynced)
-	assertEqual(t, got.ResolutionReasonDraft, card.ResolutionReasonDraft)
+	assertEqual(t, got.SolutionDraft, card.SolutionDraft)
 	assertEqual(t, got.WorkspaceRoot, card.WorkspaceRoot)
 	changed, err = s.ReopenReassignedBugFromUpstream(ctx, card.ID)
 	requireNoError(t, err)

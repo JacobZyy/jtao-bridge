@@ -29,7 +29,7 @@ const (
 const outputSchema = `{
   "type": "object",
   "additionalProperties": false,
-  "required": ["verdict", "reason", "summary", "targetWorkspaceRoot", "matchedRepos", "evidenceRefs", "handoffDraft", "decisionQuestions", "contractFinding"],
+  "required": ["verdict", "reason", "summary", "targetWorkspaceRoot", "matchedRepos", "evidenceRefs", "handoffDraft", "rootCauseDraft", "solutionDraft", "decisionQuestions", "contractFinding"],
   "properties": {
     "verdict": {"type": "string", "enum": ["frontend_local", "out_of_scope_backend", "needs_human"]},
     "reason": {"type": "string"},
@@ -45,6 +45,8 @@ const outputSchema = `{
     },
     "evidenceRefs": {"type": "array", "items": {"type": "string"}},
     "handoffDraft": {"type": "string"},
+    "rootCauseDraft": {"type":"string"},
+    "solutionDraft": {"type":"string"},
     "decisionQuestions": {"type": "array", "items": {"type": "string"}},
     "contractFinding": {"type": "string", "enum": ["not_involved", "frontend_fix_only", "frontend_complies", "uncertain"]}
   }
@@ -66,6 +68,7 @@ Use frontend_local only for a concrete cause in an owned frontend file that can 
 Use contractFinding not_involved if no API contract is involved, or frontend_fix_only if the known contract proves a frontend mistake that accounts for all relevant backend symptoms. Put the root-cause source line first.
 Use out_of_scope_backend only when the local API call demonstrably complies with the known contract and the provided evidence isolates backend data, logic or response. Set contractFinding to frontend_complies, cite the exact local call first, and draft a backend handoff describing the request, the observed response and what to inspect.
 Use needs_human whenever a source line, API contract or causal link is uncertain. Provide one to three concise decisionQuestions that would settle the boundary.
+Describe the supported technical cause in rootCauseDraft and the proposed fix in solutionDraft. Keep retest instructions separate. Leave unknown drafts empty.
 Use file:relative/path:line for source citations. Include a concise reason and summary. Use an empty array or empty string for inapplicable fields.
 
 Workspace ownership and bug evidence (JSON):
@@ -159,7 +162,7 @@ type verification struct {
 func decodeVerification(raw []byte) (verification, error) {
 	keys := []string{"verdict", "reason", "summary", "evidenceRefs", "handoffDraft", "decisionQuestions", "contractFinding"}
 	// Earlier responses may omit matches, or the target for a unique candidate.
-	if err := verifyKeys(raw, keys, "targetWorkspaceRoot", "matchedRepos"); err != nil {
+	if err := verifyKeys(raw, keys, "targetWorkspaceRoot", "matchedRepos", "rootCauseDraft", "solutionDraft"); err != nil {
 		return verification{}, err
 	}
 	var result verification

@@ -163,7 +163,12 @@ func applyTriage(card store.BugCard, project config.BugProjectConfig, result bou
 	card.HandoffDraft = result.HandoffDraft
 	card.DecisionQuestions = result.DecisionQuestions
 	card.VerifyGuide = ""
-	card.ResolutionReasonDraft = ""
+	if result.RootCauseDraft != "" {
+		card.RootCauseDraft = result.RootCauseDraft
+	}
+	if result.SolutionDraft != "" {
+		card.SolutionDraft = result.SolutionDraft
+	}
 	if result.TargetWorkspaceRoot != "" {
 		card.WorkspaceRoot = result.TargetWorkspaceRoot
 	} else if project.WorkspaceRoot != "" {

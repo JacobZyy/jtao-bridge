@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -23,6 +22,8 @@ const (
 )
 
 type MeegleResolution interface {
+	ListUnfinishedResolveFields(context.Context, string, string, string) ([]meegle.ResolveFieldSpec, error)
+	ProjectResolveTextFields(context.Context, string) (meegle.ResolveTextFields, error)
 	FindStateTransitionID(context.Context, meegle.WorkItemRef, []string, []string) (string, string, bool, error)
 	TransitionState(context.Context, *gateway.HumanApprovalToken, meegle.WorkItemRef, string) error
 	Transition(context.Context, *gateway.HumanApprovalToken, meegle.NodeTransitionRequest) error
@@ -45,12 +46,23 @@ func NewResolver(engine *Engine, meegle MeegleResolution, chat ChatReply) *Resol
 }
 
 type ResolveRequest struct {
-	BugID            string `json:"bugId"`
-	ResolutionReason string `json:"resolutionReason"`
+	BugID     string `json:"bugId"`
+	RootCause string `json:"rootCause"`
+	Solution  string `json:"solution"`
 	// A node-flow work item uses "node:<node ID>". State-flow IDs are passed as-is.
 	TransitionID string               `json:"transitionId"`
 	Fields       []meegle.FieldUpdate `json:"fields"`
 	ReplyInChat  bool                 `json:"replyInChat"`
+}
+
+func (req ResolveRequest) Validate() error {
+	if strings.TrimSpace(req.RootCause) == "" || strings.TrimSpace(req.Solution) == "" {
+		return fmt.Errorf("%w: rootCause and solution are required", ErrInvalidResolution)
+	}
+	if err := meegle.ValidateFieldUpdates(req.Fields); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidResolution, err)
+	}
+	return nil
 }
 
 // ResolutionTarget lets the HTTP and CLI entry points mint a scoped approval
@@ -69,13 +81,11 @@ func resolutionTarget(card store.BugCard, req ResolveRequest) (gateway.Resolutio
 	if err := mutableCard(card); err != nil && !retry {
 		return gateway.ResolutionTarget{}, err
 	}
-	if strings.TrimSpace(req.ResolutionReason) == "" {
-		return gateway.ResolutionTarget{}, fmt.Errorf("%w: a confirmed resolution reason is required", ErrInvalidResolution)
+	if err := req.Validate(); err != nil {
+		return gateway.ResolutionTarget{}, err
 	}
-	for _, field := range req.Fields {
-		if strings.TrimSpace(field.FieldKey) == "" {
-			return gateway.ResolutionTarget{}, fmt.Errorf("%w: fieldKey is required", ErrInvalidResolution)
-		}
+	if card.MeegleWorkItemID == "" && len(req.Fields) > 0 {
+		return gateway.ResolutionTarget{}, fmt.Errorf("%w: additional fields require a linked Meegle issue", ErrInvalidResolution)
 	}
 	target := gateway.ResolutionTarget{BugID: card.ID, MeegleWorkItemID: card.MeegleWorkItemID}
 	if target.MeegleWorkItemID != "" {
@@ -119,30 +129,38 @@ func (r *Resolver) ResolveBug(ctx context.Context, req ResolveRequest, approval 
 		return card, err
 	}
 
+	req.RootCause, req.Solution = strings.TrimSpace(req.RootCause), strings.TrimSpace(req.Solution)
+	var fields []meegle.FieldUpdate
+	if plan.item.WorkItemID != "" {
+		fields, err = r.resolutionFields(ctx, plan.item, req)
+		if err != nil {
+			return card, err
+		}
+	}
 	if err := e.db.StartBugResolution(ctx, card.ID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return card, fmt.Errorf("%w: card %q is already resolved or syncing resolution", ErrInvalidTransition, card.ID)
 		}
 		return card, err
 	}
-	reason := strings.TrimSpace(req.ResolutionReason)
+	message := "已解决\n缺陷产生原因：" + req.RootCause + "\n解决方案：" + req.Solution
 	var syncErr, commentErr error
 	if plan.item.WorkItemID != "" {
-		syncErr = r.writeMeegleResolution(ctx, approval, plan, req.Fields, reason)
+		syncErr = r.writeMeegleResolution(ctx, approval, plan, fields)
 		if syncErr == nil {
-			if err := r.meegle.CommentAdd(ctx, approval, plan.item, "已解决："+reason); err != nil {
+			if err := r.meegle.CommentAdd(ctx, approval, plan.item, message); err != nil {
 				commentErr = fmt.Errorf("post Meegle resolution comment: %w", err)
 			}
 		}
 	}
 	// A comment failure does not prevent an independently approved chat reply.
 	if syncErr == nil && target.ReplyMessageID != "" {
-		if err := r.chat.Reply(ctx, approval, target.ReplyMessageID, "Resolved\n"+reason); err != nil {
+		if err := r.chat.Reply(ctx, approval, target.ReplyMessageID, message); err != nil {
 			syncErr = fmt.Errorf("reply to Feishu message: %w", err)
 		}
 	}
 	card.ColumnStatus = store.ColumnResolved
-	card.ResolutionReasonFinal = reason
+	card.RootCauseFinal, card.SolutionFinal = req.RootCause, req.Solution
 	card.ExternalSyncStatus = store.SyncSynced
 	card.ExternalSyncError = ""
 	if externalErr := errors.Join(syncErr, commentErr); externalErr != nil {
@@ -166,7 +184,6 @@ func (r *Resolver) ResolveBug(ctx context.Context, req ResolveRequest, approval 
 
 type meegleResolutionPlan struct {
 	item         meegle.WorkItemRef
-	fieldKey     string
 	transitionID string
 	nodeID       string
 }
@@ -183,7 +200,6 @@ func (r *Resolver) prepareMeegleResolution(ctx context.Context, card store.BugCa
 	}
 	project, _ := mappedProject(r.engine.currentConfig().Projects, card, card.WorkspaceRoot)
 	plan.item = meegle.WorkItemRef{ProjectKey: card.MeegleProjectKey, WorkItemID: card.MeegleWorkItemID, WorkflowType: project.MeegleBugType}
-	plan.fieldKey = strings.TrimSpace(project.MeegleResolveFieldKey)
 	requestedID = strings.TrimSpace(requestedID)
 	if node, ok := strings.CutPrefix(requestedID, "node:"); ok {
 		if node == "" {
@@ -210,17 +226,9 @@ func (r *Resolver) prepareMeegleResolution(ctx context.Context, card store.BugCa
 	return plan, nil
 }
 
-func (r *Resolver) writeMeegleResolution(ctx context.Context, approval *gateway.HumanApprovalToken, plan meegleResolutionPlan, fields []meegle.FieldUpdate, reason string) error {
-	// One approved update supplies all prerequisites. An explicit value wins over the default reason.
-	if plan.fieldKey != "" && !slices.ContainsFunc(fields, func(field meegle.FieldUpdate) bool {
-		return field.FieldKey == plan.fieldKey
-	}) {
-		fields = append(slices.Clip(fields), meegle.FieldUpdate{FieldKey: plan.fieldKey, FieldValue: reason})
-	}
-	if len(fields) > 0 {
-		if err := r.meegle.Update(ctx, approval, plan.item, fields); err != nil {
-			return fmt.Errorf("update Meegle resolution fields: %w", err)
-		}
+func (r *Resolver) writeMeegleResolution(ctx context.Context, approval *gateway.HumanApprovalToken, plan meegleResolutionPlan, fields []meegle.FieldUpdate) error {
+	if err := r.meegle.Update(ctx, approval, plan.item, fields); err != nil {
+		return fmt.Errorf("update Meegle resolution fields: %w", err)
 	}
 	var err error
 	switch {
@@ -238,4 +246,42 @@ func (r *Resolver) writeMeegleResolution(ctx context.Context, approval *gateway.
 		return fmt.Errorf("transition Meegle work item: %w", err)
 	}
 	return nil
+}
+
+func (r *Resolver) resolutionFields(ctx context.Context, item meegle.WorkItemRef, req ResolveRequest) ([]meegle.FieldUpdate, error) {
+	unfinished, err := r.meegle.ListUnfinishedResolveFields(ctx, item.ProjectKey, item.WorkItemID, ResolvedStateKey)
+	if err != nil {
+		return nil, fmt.Errorf("discover Meegle requirements: %w", err)
+	}
+	pair, err := meegle.IdentifyResolveTextFields(unfinished)
+	if errors.Is(err, meegle.ErrMissingResolveTextFields) {
+		pair, err = r.meegle.ProjectResolveTextFields(ctx, item.ProjectKey)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: discover resolution fields: %w", ErrInvalidResolution, err)
+	}
+	fields := []meegle.FieldUpdate{
+		{FieldKey: pair.RootCause.FieldKey, FieldValue: req.RootCause},
+		{FieldKey: pair.Solution.FieldKey, FieldValue: req.Solution},
+	}
+	extra := make(map[string]string)
+	for _, f := range req.Fields {
+		extra[strings.TrimSpace(f.FieldKey)] = strings.TrimSpace(f.FieldValue)
+	}
+	for _, spec := range unfinished {
+		key := spec.FieldKey
+		if key == pair.RootCause.FieldKey || key == pair.Solution.FieldKey {
+			continue
+		}
+		value := extra[key]
+		if value == "" || !spec.Accepts(value) {
+			return nil, fmt.Errorf("%w: required field %q is missing or invalid", ErrInvalidResolution, key)
+		}
+		fields = append(fields, meegle.FieldUpdate{FieldKey: key, FieldValue: value})
+		delete(extra, key)
+	}
+	for key := range extra {
+		return nil, fmt.Errorf("%w: unexpected or conflicting field %q", ErrInvalidResolution, key)
+	}
+	return fields, nil
 }

@@ -72,7 +72,7 @@ All endpoints live under `/api/...` on `jtao-bridge` (proxied by T3 Code under `
 
 Both routes return the same snapshot. The t3code `JtaoBugTriageReactor` processes queued personal cards.
 
-The `BugOverviewSnapshot` includes an optional `resolveFieldsByProject` map. Each key is a `meegleProjectKey` and each value is the cached array of field specs for `RESOLVED`. An empty array means the last lookup found no unfinished fields. A missing key means there is no usable cache entry.
+The `BugOverviewSnapshot` includes an optional `resolveFieldsByProject` map. Each key is a `meegleProjectKey` and each value is the cached pair of required root cause and solution fields for `RESOLVED`. Fetch issue-specific requirements before submitting. A missing key means there is no usable cache entry.
 
 Overview and SSE snapshots read SQLite without running Meegle. They reuse the last authentication result from `GET /api/health`. Before the first health check, `health.meegle.authenticated` defaults to `false`.
 
@@ -106,7 +106,6 @@ Each card exposes `meegleStoryId`, `meegleStoryName` and the local mapping's `pr
       "apiClientPaths": ["src/api/", "src/services/"],
       "deliveryMode": "merge_and_push",
       "meegleBugType": "issue",
-      "meegleResolveFieldKey": "resolution_reason",
       "enabled": true
     }
   ],
@@ -135,8 +134,10 @@ Each card exposes `meegleStoryId`, `meegleStoryName` and the local mapping's `pr
       "handoffDraft": "",
       "decisionQuestions": [],
       "verifyGuide": "",
-      "resolutionReasonDraft": "",
-      "resolutionReasonFinal": "",
+      "rootCauseDraft": "",
+      "solutionDraft": "",
+      "rootCauseFinal": "",
+      "solutionFinal": "",
       "externalSyncStatus": "not_synced",
       "externalSyncError": "",
       "workspaceRoot": "/abs/path/to/repo",
@@ -197,16 +198,16 @@ Syncs one specified enabled project or all active projects and returns the summa
 
 Only `serve` starts a poller. The HTTP bridge, CLI, MCP and owner commands serialize imports for the same board using an empty SQLite lock file adjacent to the database (`<database>.sync.lock`). While polling is enabled, the service checks the lock file's modification time every 100 ms for resets from other processes. It also checks the shared sync audit when refreshing snapshots and before running a scheduled import.
 
-When Meegle marks an issue as resolved, closed or terminated, sync moves its existing local card to `resolved` and preserves any final resolution reason. Sync skips terminal issues without a local card and leaves ongoing resolutions alone. When the query omits an open card, for example after reassignment to QA, the bridge checks its status by work item ID. A non-retryable `WorkItemNotFound` from that lookup automatically resolves the local card. A missing row alone, a retryable error, an authentication failure or a timeout cannot establish resolution. A failed query or incomplete page suppresses omission checks in that space until the next successful sync. The bridge skips spaces outside the current mappings.
+When Meegle marks an issue as resolved, closed or terminated, sync moves its existing local card to `resolved` and preserves both confirmed values. Historical resolved cards may expose `resolutionReasonFinal` for display only. Migration leaves all four new values empty on those cards. Sync skips terminal issues without a local card and leaves ongoing resolutions alone. When the query omits an open card, for example after reassignment to QA, the bridge checks its status by work item ID. A non-retryable `WorkItemNotFound` from that lookup automatically resolves the local card. A missing row alone, a retryable error, an authentication failure or a timeout cannot establish resolution. A failed query or incomplete page suppresses omission checks in that space until the next successful sync. The bridge skips spaces outside the current mappings.
 
-For personal cards, when the query returns a previously resolved bug in an open state, sync clears its final resolution and triages it again. For open issues without a workspace, the bridge can resolve a linked story with `repoResolverCommand` and match repositories under `workspaceRoots` or the local jtao registry. It saves the workspace and target branch without authorizing any Feishu chats. New and reopened personal cards enter `triaging` with an `unknown` verdict. Refreshes preserve completed thread findings.
+For personal cards, when the query returns a previously resolved bug in an open state, sync clears both final values and triages it again. A failed sync retains the values while the issue is still open, unless the upstream state explicitly indicates a reopen. For open issues without a workspace, the bridge can resolve a linked story with `repoResolverCommand` and match repositories under `workspaceRoots` or the local jtao registry. It saves the workspace and target branch without authorizing any Feishu chats. New and reopened personal cards enter `triaging` with an `unknown` verdict. Refreshes preserve completed thread findings.
 
 ### `POST /api/bugs/triage`
 Send `{"bugId":"..."}` to reset a mutable personal card to `triaging` and `unknown`. The CLI equivalent is `jtao-bridge bug triage BUG_ID`.
 
 ### `POST /api/bugs/triage-result`
 
-The T3 thread records findings through `bug_record_triage` or this endpoint. Supply `bugId` and `boundaryVerdict`, with optional `triageSummary`, `boundaryReason`, `evidenceRefs`, `matchedRepos`, `handoffDraft`, `decisionQuestions` and `columnStatus`. The bridge stores `in_scope_frontend` as `frontend_local`. By default, `out_of_scope_backend` moves an open personal card to `out_of_scope` and other verdicts move it to `needs_human`. Resolved cards keep their column unless explicitly moved. Recording results starts no fix and writes nothing to Meegle.
+The T3 thread records findings through `bug_record_triage` or this endpoint. Supply `bugId` and `boundaryVerdict`, with optional `triageSummary`, `boundaryReason`, `evidenceRefs`, `matchedRepos`, `handoffDraft`, `rootCauseDraft`, `solutionDraft`, `decisionQuestions` and `columnStatus`. The bridge stores `in_scope_frontend` as `frontend_local`. By default, `out_of_scope_backend` moves an open personal card to `out_of_scope` and other verdicts move it to `needs_human`. Explicit `columnStatus: "resolved"` is rejected. Resolved cards keep their column unless explicitly reopened. The CLI accepts `--root-cause-draft` and `--solution-draft` on `bug record-triage`. Recording results starts no fix and writes nothing to Meegle.
 
 ### `POST /api/bugs/dispatch-fix`
 Request: `{ "bugId": string, "workspaceRoot"?: string, "objectiveOverride"?: string, "deliveryMode"?: string }`
@@ -214,7 +215,7 @@ Creates and launches a `jtao` Solo WorkItem via `jtao` CLI (`jtao work create` +
 
 Manual binding and automatic discovery default an empty project `deliveryMode` to `merge_and_push`. Rebinding preserves explicit settings, including `local_only`. A dispatch request can override the project mode for that fix.
 
-By default, bug fix work items follow the normal `merge_and_push` delivery workflow. Once all linked work items pass their completion checks, the bug board moves the card to `pending_verify` for human review. The bridge resolves the issue in Meegle only after a human confirms the resolution.
+By default, bug fix work items follow the normal `merge_and_push` delivery workflow. Once all linked work items pass their completion checks, the bug board moves the card to `pending_verify` for human review. Completed handoff summaries supply `solutionDraft`, while retest steps populate `verifyGuide` and the existing `rootCauseDraft` is preserved. The bridge resolves the issue in Meegle only after a human confirms the resolution.
 
 ### Link existing T3 threads and jtao work items
 
@@ -258,18 +259,20 @@ The bridge caches images up to 10 MiB each under `bug-images/<sanitizedBugID>/im
 
 Returns `{ "ok": true, "bugId": string, "targetStateKey": "RESOLVED", "targetStateName": "已解决", "fields": BugResolveFieldSpec[], "cached"?: true }`. Each unfinished field includes `fieldKey`, `fieldName`, `fieldType`, `required`, `currentValue` and `options`. Each option has an `id`, a `label` and nested `children`. Cards without a linked issue return `fields: []`.
 
-Linked issues share a SQLite cache by Meegle project and target state. A hit returns `"cached": true` with empty `currentValue` strings and runs no Meegle commands. On a miss, the bridge fetches the issue's unfinished fields, returns live values and saves only the schema. Append `&refresh=1` or `&refresh=true` to force a fresh lookup. An upstream failure returns HTTP 502 and preserves the previous cache entry. A state transition that reports `ErrFieldRequired` invalidates that entry so the next lookup fetches fresh fields.
+The versioned SQLite cache stores only the two project-wide multi-text fields identified by name or semantic key. Older entries are ignored. A hit returns `"cached": true`. The bridge always checks the linked issue for unfinished requirements, including category options. Current values and issue-specific requirements stay out of the shared cache. Append `&refresh=1` or `&refresh=true` to force a fresh lookup. An upstream failure returns HTTP 502 and preserves the previous cache entry. A state transition that reports `ErrFieldRequired` invalidates that entry so the next lookup fetches fresh fields.
 
 ### `POST /api/bugs/resolve`
 
-Send `{ "bugId": string, "resolutionReason": string, "transitionId"?: string, "fields"?: { "fieldKey": string, "fieldValue": string }[], "replyInChat": boolean }`.
+Send `{ "bugId": string, "rootCause": string, "solution": string, "transitionId"?: string, "fields"?: { "fieldKey": string, "fieldValue": string }[], "replyInChat": boolean }`.
+Both texts must be nonblank after trimming. The equivalent CLI command is `jtao-bridge bug resolve BUG_ID --root-cause "Cause" --solution "Fix" --field field_e11588=OPTION_ID --yes`. Repeat `--field KEY=VALUE` for other required fields. MCP can record drafts only.
+
 The board uses this human-confirmed action from any open column. A resolved card accepts a new attempt only when `externalSyncStatus` is `sync_failed`. Each retry requires fresh confirmation and runs the resolution steps again. Resolving a card leaves any running Solo job active.
 
 1. Mints a single-use `HumanApprovalToken` inside the request handler.
 2. When `transitionId` is omitted, looks up the unique `RESOLVED` or `已解决` transition. If no match is available the local card stays unchanged. For an already resolved item the state transition is skipped. Explicit state IDs and `node:<ID>` confirmations are supported.
-3. Sends all fields in one update before transitioning the linked work item, then posts `已解决：<reason>`. The bridge adds the reason under `meegleResolveFieldKey` only when configured and absent from the submitted fields. A comment failure is recorded on the card and in the audit log without preventing resolution or a requested reply.
+3. Validates the additional unfinished fields and rejects duplicates or overrides of the semantic pair. One update supplies 缺陷产生原因 (for example `field_3329ac`), 解决方案 (`field_9d1ca1`) and any additional requirements such as 问题归类 (`field_e11588`). Only a successful update permits transition. The subsequent comment and optional reply label the two values separately. A comment failure is recorded on the card and in the audit log without preventing resolution or a requested reply.
 4. Sends a Feishu chat reply ONLY if `replyInChat === true`.
-5. Updates the card to `columnStatus = "resolved"`, records `resolutionReasonFinal` and `externalSyncStatus` (`"synced"` or `"sync_failed"` with `externalSyncError`).
+5. Updates the card to `columnStatus = "resolved"`, records `rootCauseFinal`, `solutionFinal` and `externalSyncStatus` (`"synced"` or `"sync_failed"` with `externalSyncError`).
 
 ### `GET /api/bugs/config` & `POST /api/bugs/config`
 Reads or updates `~/.jtao-bridge/config.json`, including `ownerOpenId`, `allowedChatIds`, `channelMode`, `projects`, `botEnabled`, `repoResolverCommand` and `workspaceRoots`. Omitted fields in a POST keep their existing values. Older config files use the following defaults.

@@ -148,8 +148,8 @@ func (b *Bridge) Overview(ctx context.Context) (BugOverviewSnapshot, error) {
 	}
 	byProject := make(map[string][]meegle.ResolveFieldSpec, len(cached))
 	for projectKey, data := range cached {
-		if fields := decodeResolveFieldsCache(data); fields != nil {
-			byProject[projectKey] = fields
+		if pair, ok := decodeResolveFieldsCache(data); ok {
+			byProject[projectKey] = pair.WithUnfinished(nil)
 		}
 	}
 	counts := BugCounts{Total: len(cards)}

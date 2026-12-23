@@ -45,28 +45,27 @@ type Config struct {
 }
 
 type BugProjectConfig struct {
-	ID                    string       `json:"id"`
-	Name                  string       `json:"name"`
-	MeegleProjectKey      string       `json:"meegleProjectKey"`
-	MeegleSimpleName      string       `json:"meegleSimpleName,omitempty"`
-	MeegleStoryID         string       `json:"meegleStoryId,omitempty"`
-	MeegleStoryName       string       `json:"meegleStoryName,omitempty"`
-	MeegleStoryURL        string       `json:"meegleStoryUrl,omitempty"`
-	MeegleStoryFieldKey   string       `json:"meegleStoryFieldKey,omitempty"`
-	FeishuChatIDs         []string     `json:"feishuChatIds"`
-	WorkspaceRoot         string       `json:"workspaceRoot"`
-	StoryWorkspaceRoot    string       `json:"storyWorkspaceRoot,omitempty"`
-	RepoRole              RepoRole     `json:"repoRole"`
-	TargetBranch          string       `json:"targetBranch,omitempty"`
-	BoundRepos            []BoundRepo  `json:"boundRepos,omitempty"`
-	OwnedPaths            []string     `json:"ownedPaths"`
-	APIClientPaths        []string     `json:"apiClientPaths"`
-	DeliveryMode          DeliveryMode `json:"deliveryMode"`
-	MeegleBugType         string       `json:"meegleBugType"`
-	MeegleResolveFieldKey string       `json:"meegleResolveFieldKey"`
-	MeegleRoleHints       []string     `json:"meegleRoleHints,omitempty"`
-	Enabled               bool         `json:"enabled"`
-	Archived              bool         `json:"archived,omitempty"`
+	ID                  string       `json:"id"`
+	Name                string       `json:"name"`
+	MeegleProjectKey    string       `json:"meegleProjectKey"`
+	MeegleSimpleName    string       `json:"meegleSimpleName,omitempty"`
+	MeegleStoryID       string       `json:"meegleStoryId,omitempty"`
+	MeegleStoryName     string       `json:"meegleStoryName,omitempty"`
+	MeegleStoryURL      string       `json:"meegleStoryUrl,omitempty"`
+	MeegleStoryFieldKey string       `json:"meegleStoryFieldKey,omitempty"`
+	FeishuChatIDs       []string     `json:"feishuChatIds"`
+	WorkspaceRoot       string       `json:"workspaceRoot"`
+	StoryWorkspaceRoot  string       `json:"storyWorkspaceRoot,omitempty"`
+	RepoRole            RepoRole     `json:"repoRole"`
+	TargetBranch        string       `json:"targetBranch,omitempty"`
+	BoundRepos          []BoundRepo  `json:"boundRepos,omitempty"`
+	OwnedPaths          []string     `json:"ownedPaths"`
+	APIClientPaths      []string     `json:"apiClientPaths"`
+	DeliveryMode        DeliveryMode `json:"deliveryMode"`
+	MeegleBugType       string       `json:"meegleBugType"`
+	MeegleRoleHints     []string     `json:"meegleRoleHints,omitempty"`
+	Enabled             bool         `json:"enabled"`
+	Archived            bool         `json:"archived,omitempty"`
 }
 
 // ProjectMapping is the project configuration shared by a story and its repositories.

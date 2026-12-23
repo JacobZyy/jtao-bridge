@@ -234,3 +234,19 @@ func TestConcurrentDetailAndMetadataExpiry(t *testing.T) {
 		}
 	}
 }
+
+func TestIdentifyResolveTextFields(t *testing.T) {
+	cause := ResolveFieldSpec{FieldKey: "field_3329ac", FieldName: "缺陷产生原因", FieldType: "multi-text"}
+	fix := ResolveFieldSpec{FieldKey: "field_9d1ca1", FieldName: "解决方案", FieldType: "multi-text"}
+	for _, fields := range [][]ResolveFieldSpec{{fix, cause}, {cause, fix}} {
+		pair, err := IdentifyResolveTextFields(fields)
+		if err != nil || pair.RootCause.FieldKey != cause.FieldKey || pair.Solution.FieldKey != fix.FieldKey {
+			t.Fatalf("%+v %v", pair, err)
+		}
+	}
+	for _, fields := range [][]ResolveFieldSpec{{cause}, {cause, fix, fix}, {cause, {FieldKey: "resolution_reason", FieldType: "multi-text"}}, {cause, {FieldKey: "solution", FieldType: "text"}}} {
+		if _, err := IdentifyResolveTextFields(fields); err == nil {
+			t.Fatalf("accepted %+v", fields)
+		}
+	}
+}

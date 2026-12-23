@@ -42,7 +42,7 @@ func bridgeFixture(t *testing.T) *Bridge {
 	cfg.OwnerOpenID = "ou_owner"
 	cfg.Projects = []config.BugProjectConfig{{
 		ID: "web", Name: "Frontend", MeegleProjectKey: "frontend", WorkspaceRoot: dir, RepoRole: config.RepoRoleFrontend,
-		OwnedPaths: []string{"src/"}, DeliveryMode: config.DeliveryModeLocalOnly, MeegleBugType: "issue", MeegleResolveFieldKey: "resolution_reason", Enabled: true,
+		OwnedPaths: []string{"src/"}, DeliveryMode: config.DeliveryModeLocalOnly, MeegleBugType: "issue", Enabled: true,
 	}}
 	if err := config.Save(cfg); err != nil {
 		t.Fatal(err)
@@ -300,6 +300,9 @@ func TestResolveRequiresApprovalAndHonorsReplyFlag(t *testing.T) {
 			})
 			var calls []string
 			runner := testRunner(func(_ context.Context, binary string, args ...string) ([]byte, []byte, error) {
+				if data := resolveMetadata(args[1], false); data != nil {
+					return data, nil, nil
+				}
 				calls = append(calls, strings.Join(args[:2], " "))
 				if binary == "lark-cli" {
 					if args[5] != "om_42" {
@@ -318,11 +321,13 @@ func TestResolveRequiresApprovalAndHonorsReplyFlag(t *testing.T) {
 			})
 			b.meegle = meegle.New("", runner)
 			b.channel = func(config.ChannelMode) (gateway.ChannelAdapter, error) { return larkcli.New("", nil, runner), nil }
-			post(t, b, "/api/bugs/resolve", `{"bugId":"bug1","resolutionReason":"Fixed and verified"}`, http.StatusBadRequest)
-			post(t, b, "/api/bugs/resolve", `{"bugId":"bug1","resolutionReason":" ","replyInChat":false}`, http.StatusBadRequest)
-			body := fmt.Sprintf(`{"bugId":"bug1","resolutionReason":"Fixed and verified","transitionId":"close","replyInChat":%t}`, tc.reply)
+			post(t, b, "/api/bugs/resolve", `{"bugId":"bug1","rootCause":"cause","solution":"Fixed and verified"}`, http.StatusBadRequest)
+			post(t, b, "/api/bugs/resolve", `{"bugId":"bug1","rootCause":"cause","solution":" ","replyInChat":false}`, http.StatusBadRequest)
+			post(t, b, "/api/bugs/resolve", `{"bugId":"bug1","solution":"fix","transitionId":"close","replyInChat":false}`, 400)
+			post(t, b, "/api/bugs/resolve", `{"bugId":"bug1","rootCause":"cause","replyInChat":false}`, 400)
+			body := fmt.Sprintf(`{"bugId":"bug1","rootCause":"cause","solution":"Fixed and verified","transitionId":"close","replyInChat":%t}`, tc.reply)
 			card := responseAs[store.BugCardWithLinks](t, post(t, b, "/api/bugs/resolve", body, http.StatusOK))
-			if card.ColumnStatus != store.ColumnResolved || card.ResolutionReasonFinal != "Fixed and verified" {
+			if card.ColumnStatus != store.ColumnResolved || card.RootCauseFinal != "cause" || card.SolutionFinal != "Fixed and verified" {
 				t.Fatalf("resolved card = %+v", card)
 			}
 			if tc.failWrite {
@@ -350,6 +355,9 @@ func TestResolveRetriesFailedFieldUpdateWithExplicitValues(t *testing.T) {
 	})
 	var calls []string
 	b.meegle = meegle.New("", testRunner(func(ctx context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		if data := resolveMetadata(args[1], len(calls) > 0); data != nil {
+			return data, nil, nil
+		}
 		op := strings.Join(args[:2], " ")
 		calls = append(calls, op)
 		if op == "workitem update" {
@@ -362,16 +370,18 @@ func TestResolveRetriesFailedFieldUpdateWithExplicitValues(t *testing.T) {
 			}
 			assertWireJSON(t, []byte(args[len(args)-1]), `{
 				"project_key":"frontend","work_item_id":"42","fields":[
-					{"field_key":"category","field_value":"leaf-1"},
-					{"field_key":"resolution_reason","field_value":"Edited notes"}
+					{"field_key":"cause_key","field_value":"cause"},{"field_key":"fix_key","field_value":"Verified"},{"field_key":"category","field_value":"leaf-1"}
 				]
 			}`)
 		}
 		return []byte(`{"data":{}}`), nil, nil
 	}))
 	const path = "/api/bugs/resolve"
-	const base = `{"bugId":"bug","resolutionReason":"Verified","transitionId":"finish","replyInChat":false`
+	const base = `{"bugId":"bug","rootCause":"cause","solution":"Verified","transitionId":"finish","replyInChat":false`
 	for _, invalid := range []string{
+		`{"fieldKey":"cause_key","fieldValue":"conflict"}`,
+		`{"fieldKey":"fix_key","fieldValue":"conflict"}`,
+		`{"fieldKey":"category","fieldValue":"a"},{"fieldKey":"category","fieldValue":"b"}`,
 		`{"fieldKey":" ", "fieldValue":"notes"}`,
 		`{"field_key":"category","field_value":"leaf"}`,
 		`{"fieldKey":"category","fieldValue":42}`,
@@ -383,10 +393,16 @@ func TestResolveRetriesFailedFieldUpdateWithExplicitValues(t *testing.T) {
 		!strings.Contains(first.ExternalSyncError, "missing category") || !reflect.DeepEqual(calls, []string{"workitem update"}) {
 		t.Fatalf("first attempt = %+v, calls = %v", first, calls)
 	}
-	retry := base + `,"fields":[{"fieldKey":"category","fieldValue":"leaf-1"},{"fieldKey":"resolution_reason","fieldValue":"Edited notes"}]}`
+	post(t, b, path, base+"}", http.StatusBadRequest)
+	post(t, b, path, base+`,"fields":[{"fieldKey":"category","fieldValue":"unknown"}]}`, http.StatusBadRequest)
+	saved, err := b.db.GetBugCard(t.Context(), "bug")
+	if err != nil || saved.ExternalSyncStatus != store.SyncFailed || saved.RootCauseFinal != "cause" || saved.SolutionFinal != "Verified" || len(calls) != 1 {
+		t.Fatalf("invalid retry changed state %+v %v", saved, err)
+	}
+	retry := base + `,"fields":[{"fieldKey":"category","fieldValue":"leaf-1"}]}`
 	card := responseAs[store.BugCardWithLinks](t, post(t, b, path, retry, http.StatusOK))
 	if card.ColumnStatus != store.ColumnResolved || card.ExternalSyncStatus != store.SyncSynced ||
-		card.ExternalSyncError != "" || card.ResolutionReasonFinal != "Verified" {
+		card.ExternalSyncError != "" || card.RootCauseFinal != "cause" || card.SolutionFinal != "Verified" {
 		t.Fatalf("retry = %+v", card)
 	}
 	post(t, b, path, retry, http.StatusBadRequest)
@@ -423,6 +439,9 @@ func TestConcurrentResolutionClaimsAcrossBridgeInstances(t *testing.T) {
 				return nil, nil, ctx.Err()
 			}
 		}
+		if data := resolveMetadata(args[1], false); data != nil {
+			return data, nil, nil
+		}
 		writes.Add(1)
 		return []byte(`{"data":{}}`), nil, nil
 	}))
@@ -433,7 +452,7 @@ func TestConcurrentResolutionClaimsAcrossBridgeInstances(t *testing.T) {
 	for _, bridge := range []*Bridge{first, second} {
 		go func() {
 			w := httptest.NewRecorder()
-			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/bugs/resolve", strings.NewReader(`{"bugId":"bug1","resolutionReason":"Verified","replyInChat":false}`))
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/bugs/resolve", strings.NewReader(`{"bugId":"bug1","rootCause":"cause","solution":"Verified","replyInChat":false}`))
 			bridge.Handler().ServeHTTP(w, req)
 			responses <- w
 		}()
@@ -685,10 +704,11 @@ func TestThreadTriageHTTP(t *testing.T) {
 	if got.ColumnStatus != "triaging" || got.BoundaryVerdict != "unknown" {
 		t.Fatalf("%+v", got)
 	}
+	post(t, b, "/api/bugs/triage-result", `{"bugId":"one","boundaryVerdict":"needs_human","columnStatus":"resolved"}`, 400)
 	post(t, b, "/api/bugs/triage-result", `{"bugId":"one","boundaryVerdict":"bad"}`, 400)
 	post(t, b, "/api/bugs/triage-result", `{"bugId":"missing","boundaryVerdict":"needs_human"}`, 404)
-	got = update("triage-result", `{"bugId":"one","boundaryVerdict":"in_scope_frontend","triageSummary":"layout"}`)
-	if got.ColumnStatus != "needs_human" || got.TriageSummary != "layout" {
+	got = update("triage-result", `{"bugId":"one","boundaryVerdict":"in_scope_frontend","triageSummary":"layout","rootCauseDraft":"cause","solutionDraft":"fix"}`)
+	if got.ColumnStatus != "needs_human" || got.TriageSummary != "layout" || got.RootCauseDraft != "cause" || got.SolutionDraft != "fix" {
 		t.Fatalf("%+v", got)
 	}
 }

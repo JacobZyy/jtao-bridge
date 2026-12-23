@@ -476,7 +476,7 @@ func TestCodexVerifierUsesReadOnlySchemaAndFinalMessage(t *testing.T) {
 				}
 			} `json:"properties"`
 		}
-		if err := json.Unmarshal(schema, &fields); err != nil || fields.AdditionalProperties || len(fields.Required) != 9 ||
+		if err := json.Unmarshal(schema, &fields); err != nil || fields.AdditionalProperties || len(fields.Required) != 11 ||
 			!slices.Contains(fields.Required, "targetWorkspaceRoot") || fields.Properties["targetWorkspaceRoot"].Type != "string" {
 			t.Fatalf("output schema: %s (%v)", schema, err)
 		}

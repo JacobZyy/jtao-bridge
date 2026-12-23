@@ -1,12 +1,12 @@
 package bug
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/JacobZyy/jtao-bridge/internal/boundary"
@@ -240,7 +240,8 @@ func (e *Engine) syncMeegleBug(ctx context.Context, project config.BugProjectCon
 	var reopened bool
 	var err error
 	switch {
-	case existing.AssistOnly == assist && existing.ColumnStatus == store.ColumnResolved && existing.ExternalSyncStatus != store.SyncInProgress:
+	case existing.AssistOnly == assist && existing.ColumnStatus == store.ColumnResolved && existing.ExternalSyncStatus != store.SyncInProgress &&
+		(existing.ExternalSyncStatus != store.SyncFailed || strings.EqualFold(item.StatusKey, "REOPENED")):
 		reopened, err = e.db.ReopenBugFromUpstream(ctx, existing.ID)
 	case !assist && existing.ColumnStatus == store.ColumnOutOfScope && existing.ExternalSyncStatus == store.SyncSynced:
 		reopened, err = e.db.ReopenReassignedBugFromUpstream(ctx, existing.ID)
@@ -308,7 +309,7 @@ func (e *Engine) resolveMissingWorkItem(ctx context.Context, id string, summary 
 	unlock := e.lockCard(id)
 	defer unlock()
 	const reason = "飞书侧已删除或移走"
-	changed, err := e.db.MarkBugResolvedFromUpstream(ctx, id, reason)
+	changed, err := e.db.MarkBugResolvedFromUpstream(ctx, id)
 	if changed {
 		summary.Updated++
 		e.auditMeegle(ctx, id, "resolve_meegle_work_item_not_found", "system", reason)
@@ -354,8 +355,7 @@ func (e *Engine) reconcileSnapshot(ctx context.Context, card store.BugCard, snap
 	}
 	var changed bool
 	if meegle.IsTerminalStatus(snapshot.StatusKey, snapshot.StatusName) {
-		note := fmt.Sprintf("Synced from Feishu Project (%s)", cmp.Or(snapshot.StatusName, snapshot.StatusKey))
-		changed, err = e.db.MarkBugResolvedFromUpstream(ctx, card.ID, note)
+		changed, err = e.db.MarkBugResolvedFromUpstream(ctx, card.ID)
 	}
 	if changed || storyChanged {
 		summary.Updated++

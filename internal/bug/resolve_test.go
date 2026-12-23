@@ -41,47 +41,42 @@ func TestResolveBugBackfillsAndTransitionsWithOptionalReply(t *testing.T) {
 		name         string
 		transitionID string
 		reply        bool
-		reasonKey    string
 		fields       []meegle.FieldUpdate
 		wantFields   []cliField
 		wantCalls    []string
 	}{
 		{
-			name: "reason only", transitionID: "42", reasonKey: "notes",
-			wantFields: []cliField{{"notes", reason}},
+			name: "semantic fields", transitionID: "42",
+			wantFields: []cliField{{"field_3329ac", "cause"}, {"field_9d1ca1", reason}},
 			wantCalls:  []string{"workitem update", "workflow transition-state", "comment add"},
 		},
 		{
 			name: "node confirmation and reply", transitionID: "node:verified", reply: true,
-			reasonKey: " notes ", fields: []meegle.FieldUpdate{choice},
-			wantFields: []cliField{{"category", "leaf-1"}, {"notes", reason}},
+			fields:     []meegle.FieldUpdate{choice},
+			wantFields: []cliField{{"field_3329ac", "cause"}, {"field_9d1ca1", reason}, {"category", "leaf-1"}},
 			wantCalls:  []string{"workitem update", "workflow transition", "comment add", "reply"},
 		},
 		{
-			name: "explicit field wins before discovered transition", reasonKey: "notes",
-			fields:     []meegle.FieldUpdate{choice, {FieldKey: "notes", FieldValue: "Edited\nnotes"}},
-			wantFields: []cliField{{"category", "leaf-1"}, {"notes", "Edited\nnotes"}},
-			wantCalls:  []string{"workflow list-state-transitions", "workitem update", "workflow transition-state", "comment add"},
-		},
-		{
-			name: "dynamic fields without a configured reason", transitionID: "42",
+			name:       "discovered transition",
 			fields:     []meegle.FieldUpdate{choice},
-			wantFields: []cliField{{"category", "leaf-1"}},
-			wantCalls:  []string{"workitem update", "workflow transition-state", "comment add"},
+			wantFields: []cliField{{"field_3329ac", "cause"}, {"field_9d1ca1", reason}, {"category", "leaf-1"}},
+			wantCalls:  []string{"workflow list-state-transitions", "workitem update", "workflow transition-state", "comment add"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			engine, cfg := engineFixture(t, nil, nil)
-			cfg.Projects[0].MeegleResolveFieldKey = tc.reasonKey
 			card := addCard(t, engine, cfg, store.ColumnPendingVerify)
 			card.MeegleWorkItemID = "98765"
-			card.ResolutionReasonDraft = "A draft awaiting review."
+			card.SolutionDraft = "A draft awaiting review."
 			if err := engine.db.UpdateBugCard(t.Context(), card); err != nil {
 				t.Fatal(err)
 			}
-			req := ResolveRequest{BugID: card.ID, TransitionID: tc.transitionID, ResolutionReason: reason, Fields: tc.fields, ReplyInChat: tc.reply}
+			req := ResolveRequest{BugID: card.ID, TransitionID: tc.transitionID, RootCause: "cause", Solution: reason, Fields: tc.fields, ReplyInChat: tc.reply}
 			var calls []string
 			client := meegle.New("meegle-test", commandFunc(func(ctx context.Context, bin string, args ...string) ([]byte, []byte, error) {
+				if data := resolutionMetadata(args[1], len(tc.fields) > 0); data != nil {
+					return data, nil, nil
+				}
 				if bin != "meegle-test" || !slices.Equal(args[2:6], []string{"--format", "json", "--envelope", "--params"}) {
 					t.Fatalf("unexpected Meegle command: %s %v", bin, args)
 				}
@@ -114,7 +109,7 @@ func TestResolveBugBackfillsAndTransitionsWithOptionalReply(t *testing.T) {
 						t.Fatalf("node confirmation: %+v", params)
 					}
 				case "comment add":
-					if params.Content != "已解决："+req.ResolutionReason {
+					if params.Content != "已解决\n缺陷产生原因：cause\n解决方案："+req.Solution {
 						t.Fatalf("wrong resolution comment: %q", params.Content)
 					}
 				case "workflow transition-state":
@@ -136,7 +131,7 @@ func TestResolveBugBackfillsAndTransitionsWithOptionalReply(t *testing.T) {
 			}))
 			chat := replyFunc(func(_ context.Context, _ *gateway.HumanApprovalToken, id, text string) error {
 				calls = append(calls, "reply")
-				if id != "om_bug" || text != "Resolved\n"+req.ResolutionReason {
+				if id != "om_bug" || text != "已解决\n缺陷产生原因：cause\n解决方案："+req.Solution {
 					t.Fatalf("wrong reply: %q %q", id, text)
 				}
 				return nil
@@ -152,7 +147,7 @@ func TestResolveBugBackfillsAndTransitionsWithOptionalReply(t *testing.T) {
 				return err
 			})
 			if err != nil || card.ColumnStatus != store.ColumnResolved || card.ExternalSyncStatus != store.SyncSynced ||
-				card.ResolutionReasonFinal != req.ResolutionReason || card.ResolutionReasonDraft != "A draft awaiting review." {
+				card.SolutionFinal != req.Solution || card.SolutionDraft != "A draft awaiting review." {
 				t.Fatalf("resolved card = %+v (%v)", card, err)
 			}
 			if !slices.Equal(calls, tc.wantCalls) {
@@ -169,7 +164,7 @@ func TestResolveRequiresApprovalForLocalCardsAndBindsReplyChoice(t *testing.T) {
 	engine, cfg := engineFixture(t, nil, nil)
 	card := addCard(t, engine, cfg, store.ColumnPendingVerify)
 	resolver := NewResolver(engine, nil, nil)
-	req := ResolveRequest{BugID: card.ID, ResolutionReason: "Verified"}
+	req := ResolveRequest{BugID: card.ID, RootCause: "cause", Solution: "Verified"}
 	if _, err := resolver.ResolveBug(t.Context(), req, nil); !errors.Is(err, gateway.ErrHumanApprovalRequired) {
 		t.Fatalf("unconfirmed resolution = %v", err)
 	}
@@ -205,7 +200,6 @@ func TestResolveFromAnyOpenColumnWithLiveMeegleStates(t *testing.T) {
 	} {
 		t.Run(string(column), func(t *testing.T) {
 			engine, cfg := engineFixture(t, nil, nil)
-			cfg.Projects[0].MeegleResolveFieldKey = ""
 			cfg.Projects[0].MeegleBugType = "custom_issue"
 			card := addCard(t, engine, cfg, column)
 			card.MeegleWorkItemID = "42"
@@ -218,6 +212,9 @@ func TestResolveFromAnyOpenColumnWithLiveMeegleStates(t *testing.T) {
 			alreadyResolved := column == store.ColumnOutOfScope
 			var calls []string
 			client := meegle.New("", commandFunc(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+				if data := resolutionMetadata(args[1], false); data != nil {
+					return data, nil, nil
+				}
 				calls = append(calls, args[1])
 				switch args[1] {
 				case "list-state-transitions":
@@ -232,8 +229,9 @@ func TestResolveFromAnyOpenColumnWithLiveMeegleStates(t *testing.T) {
 					if !strings.Contains(args[6], `"transition_id":"99"`) {
 						t.Fatalf("unexpected transition: %s", args[6])
 					}
+				case "update":
 				case "add":
-					if !strings.Contains(args[6], `"content":"已解决：验证通过"`) {
+					if !strings.Contains(args[6], `"content":"已解决\n缺陷产生原因：cause\n解决方案：验证通过"`) {
 						t.Fatalf("unexpected comment: %s", args[6])
 					}
 				default:
@@ -241,10 +239,10 @@ func TestResolveFromAnyOpenColumnWithLiveMeegleStates(t *testing.T) {
 				}
 				return []byte(`{"data":null}`), nil, nil
 			}))
-			got, err := approvedResolve(t, NewResolver(engine, client, nil), ResolveRequest{BugID: card.ID, ResolutionReason: " 验证通过 "})
-			want := []string{"list-state-transitions", "transition-state", "add"}
+			got, err := approvedResolve(t, NewResolver(engine, client, nil), ResolveRequest{BugID: card.ID, RootCause: "cause", Solution: " 验证通过 "})
+			want := []string{"list-state-transitions", "update", "transition-state", "add"}
 			if alreadyResolved {
-				want = []string{"list-state-transitions", "add"}
+				want = []string{"list-state-transitions", "update", "add"}
 			}
 			if err != nil || got.ColumnStatus != store.ColumnResolved || got.ExternalSyncStatus != store.SyncSynced || !slices.Equal(calls, want) {
 				t.Fatalf("resolved = %+v (%v), calls = %v", got, err, calls)
@@ -261,12 +259,15 @@ func TestResolveMissingTransitionLeavesBugOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := meegle.New("", commandFunc(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		if data := resolutionMetadata(args[1], false); data != nil {
+			return data, nil, nil
+		}
 		if args[1] != "list-state-transitions" {
 			t.Fatalf("unexpected write: %v", args)
 		}
 		return []byte(`{"data":{"state_key":"OPEN","transition":[{"id":1,"state_key":"CLOSED","state_name":"已关闭"}]}}`), nil, nil
 	}))
-	_, err := approvedResolve(t, NewResolver(engine, client, nil), ResolveRequest{BugID: card.ID, ResolutionReason: "Verified"})
+	_, err := approvedResolve(t, NewResolver(engine, client, nil), ResolveRequest{BugID: card.ID, RootCause: "cause", Solution: "Verified"})
 	if !errors.Is(err, ErrInvalidResolution) || !strings.Contains(err.Error(), "RESOLVED") || onlyCard(t, engine).ColumnStatus != store.ColumnTriaging {
 		t.Fatalf("missing RESOLVED transition = %v", err)
 	}
@@ -281,6 +282,9 @@ func TestResolveCommentFailureIsAuditedAndStillReplies(t *testing.T) {
 	}
 	var calls []string
 	client := meegle.New("", commandFunc(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		if data := resolutionMetadata(args[1], false); data != nil {
+			return data, nil, nil
+		}
 		calls = append(calls, args[1])
 		if args[0] == "comment" {
 			return nil, nil, errors.New("comment refused")
@@ -292,7 +296,7 @@ func TestResolveCommentFailureIsAuditedAndStillReplies(t *testing.T) {
 		return nil
 	})
 	got, err := approvedResolve(t, NewResolver(engine, client, chat), ResolveRequest{
-		BugID: card.ID, TransitionID: "resolve", ResolutionReason: "Verified", ReplyInChat: true,
+		BugID: card.ID, TransitionID: "resolve", RootCause: "cause", Solution: "Verified", ReplyInChat: true,
 	})
 	if err != nil || got.ColumnStatus != store.ColumnResolved || !strings.Contains(got.ExternalSyncError, "comment refused") ||
 		!slices.Equal(calls, []string{"update", "transition-state", "add", "reply"}) {
@@ -312,12 +316,15 @@ func TestResolveAmbiguousTransitionLeavesBugOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := meegle.New("", commandFunc(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		if data := resolutionMetadata(args[1], false); data != nil {
+			return data, nil, nil
+		}
 		if args[1] != "list-state-transitions" {
 			t.Fatalf("unexpected write: %v", args)
 		}
 		return []byte(`{"data":{"transitions":[{"transition_id":"a","to_status_name":"Resolved"},{"transition_id":"b","to_status_name":"已解决"}]}}`), nil, nil
 	}))
-	_, err := approvedResolve(t, NewResolver(engine, client, nil), ResolveRequest{BugID: card.ID, ResolutionReason: "Verified"})
+	_, err := approvedResolve(t, NewResolver(engine, client, nil), ResolveRequest{BugID: card.ID, RootCause: "cause", Solution: "Verified"})
 	if !errors.Is(err, ErrInvalidResolution) {
 		t.Fatalf("ambiguous transition = %v", err)
 	}
@@ -340,6 +347,9 @@ func TestResolveRecordsExternalFailureAndRequiresFreshApprovalToRetry(t *testing
 			retry := false
 			var calls []string
 			client := meegle.New("", commandFunc(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+				if data := resolutionMetadata(args[1], false); data != nil {
+					return data, nil, nil
+				}
 				calls = append(calls, args[1])
 				if !retry && args[1] == failed {
 					return nil, nil, failure
@@ -356,15 +366,24 @@ func TestResolveRecordsExternalFailureAndRequiresFreshApprovalToRetry(t *testing
 				}
 				return nil
 			}))
-			req := ResolveRequest{BugID: card.ID, TransitionID: "42", ResolutionReason: "Verified", ReplyInChat: true}
+			req := ResolveRequest{BugID: card.ID, TransitionID: "42", RootCause: "cause", Solution: "Verified", ReplyInChat: true}
 			got, err := approvedResolve(t, resolver, req)
 			want := []string{"update", "transition-state", "add", "reply"}
 			if !slices.Equal(calls, want[:slices.Index(want, failed)+1]) || !errors.Is(err, failure) ||
 				got.ColumnStatus != store.ColumnResolved || got.ExternalSyncStatus != store.SyncFailed ||
-				!strings.Contains(got.ExternalSyncError, "transport failed") || got.ResolutionReasonFinal != req.ResolutionReason {
+				!strings.Contains(got.ExternalSyncError, "transport failed") || got.RootCauseFinal != req.RootCause || got.SolutionFinal != req.Solution {
 				t.Fatalf("after %s failure: %+v (%v), calls %v", failed, got, err, calls)
 			}
 			before := len(calls)
+			for _, invalid := range []ResolveRequest{{BugID: card.ID, TransitionID: "42", RootCause: " ", Solution: "fix"}, {BugID: card.ID, TransitionID: "node:verify", RootCause: "cause", Solution: " "}} {
+				if _, err := resolver.ResolveBug(t.Context(), invalid, nil); !errors.Is(err, ErrInvalidResolution) || len(calls) != before {
+					t.Fatalf("invalid retry: %v %v", err, calls)
+				}
+				saved := onlyCard(t, engine)
+				if saved.RootCauseFinal != req.RootCause || saved.SolutionFinal != req.Solution || saved.ExternalSyncStatus != store.SyncFailed {
+					t.Fatalf("lost confirmed values %+v", saved)
+				}
+			}
 			if _, err := resolver.ResolveBug(t.Context(), req, nil); !errors.Is(err, gateway.ErrHumanApprovalRequired) || len(calls) != before {
 				t.Fatalf("unapproved retry = %v, calls %v", err, calls)
 			}
@@ -373,7 +392,7 @@ func TestResolveRecordsExternalFailureAndRequiresFreshApprovalToRetry(t *testing
 			}
 			retry = true
 			calls = nil
-			req.ResolutionReason = "Verified again"
+			req.Solution = "Verified again"
 			if failed == "reply" {
 				// The first attempt reached the target state before the reply failed.
 				req.TransitionID = ""
@@ -381,7 +400,7 @@ func TestResolveRecordsExternalFailureAndRequiresFreshApprovalToRetry(t *testing
 			}
 			got, err = approvedResolve(t, resolver, req)
 			if err != nil || got.ColumnStatus != store.ColumnResolved || got.ExternalSyncStatus != store.SyncSynced ||
-				got.ExternalSyncError != "" || got.ResolutionReasonFinal != req.ResolutionReason || !slices.Equal(calls, want) {
+				got.ExternalSyncError != "" || got.SolutionFinal != req.Solution || !slices.Equal(calls, want) {
 				t.Fatalf("retry = %+v (%v), calls %v", got, err, calls)
 			}
 			if _, err := approvedResolve(t, resolver, req); !errors.Is(err, ErrInvalidTransition) || !slices.Equal(calls, want) {
@@ -403,7 +422,6 @@ func TestResolveInvalidatesCacheOnlyForRequiredStateFields(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			engine, cfg := engineFixture(t, nil, nil)
-			cfg.Projects[0].MeegleResolveFieldKey = ""
 			card := addCard(t, engine, cfg, store.ColumnPendingVerify)
 			card.MeegleWorkItemID = "5"
 			if err := engine.db.UpdateBugCard(ctx, card); err != nil {
@@ -413,13 +431,19 @@ func TestResolveInvalidatesCacheOnlyForRequiredStateFields(t *testing.T) {
 				t.Fatal(err)
 			}
 			client := meegle.New("", commandFunc(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+				if data := resolutionMetadata(args[1], false); data != nil {
+					return data, nil, nil
+				}
+				if args[1] == "update" {
+					return []byte(`{"data":{}}`), nil, nil
+				}
 				if args[1] != "transition-state" && args[1] != "transition" {
 					t.Fatalf("unexpected Meegle command %v", args)
 				}
 				return []byte(`{"error":{"code":"` + tc.failure + `"}}`), nil, nil
 			}))
 			got, err := approvedResolve(t, NewResolver(engine, client, nil), ResolveRequest{
-				BugID: card.ID, TransitionID: tc.transitionID, ResolutionReason: "Verified",
+				BugID: card.ID, TransitionID: tc.transitionID, RootCause: "cause", Solution: "Verified",
 			})
 			if !errors.Is(err, ErrResolutionSyncFailed) || got.ExternalSyncStatus != store.SyncFailed || !strings.Contains(got.ExternalSyncError, tc.failure) {
 				t.Fatalf("failed transition = %+v, err = %v", got, err)
@@ -449,4 +473,17 @@ func approvedResolve(t *testing.T, resolver *Resolver, req ResolveRequest) (stor
 		return resolveErr
 	})
 	return card, err
+}
+
+func resolutionMetadata(op string, category bool) []byte {
+	switch op {
+	case "list-state-required":
+		if category {
+			return []byte(`{"data":{"form_items":[{"key":"field_9d1ca1"},{"key":"category"},{"key":"field_3329ac"}]}}`)
+		}
+		return []byte(`{"data":{"form_items":[]}}`)
+	case "meta-fields":
+		return []byte(`{"data":{"list":[{"field_key":"field_9d1ca1","field_name":"解决方案","field_type":"multi-text"},{"field_key":"category","field_name":"问题归类","field_type":"tree-select","option":[{"option_id":"leaf-1"}]},{"field_key":"field_3329ac","field_name":"缺陷产生原因","field_type":"multi-text"}]}}`)
+	}
+	return nil
 }

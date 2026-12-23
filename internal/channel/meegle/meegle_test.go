@@ -37,8 +37,8 @@ func TestReadCommands(t *testing.T) {
 		{"comment", "list", `{"project_key":"proj","work_item_id":"9007199254740993"}`, func(c *Client) (json.RawMessage, error) {
 			return c.CommentList(ctx, item)
 		}},
-		{"workitem", "meta-fields", `{"project_key":"proj","work_item_type":"issue","field_keys":["resolution_reason"],"page_num":1}`, func(c *Client) (json.RawMessage, error) {
-			return c.MetaFields(ctx, MetaFieldsRequest{ProjectKey: "proj", WorkItemType: "issue", FieldKeys: []string{"resolution_reason"}, PageNum: 1})
+		{"workitem", "meta-fields", `{"project_key":"proj","work_item_type":"issue","field_keys":["field_3329ac"],"page_num":1}`, func(c *Client) (json.RawMessage, error) {
+			return c.MetaFields(ctx, MetaFieldsRequest{ProjectKey: "proj", WorkItemType: "issue", FieldKeys: []string{"field_3329ac"}, PageNum: 1})
 		}},
 		{"workflow", "list-state-transitions", `{"project_key":"proj","work_item_id":"9007199254740993","work_item_type":"issue","user_key":"user"}`, func(c *Client) (json.RawMessage, error) {
 			return c.ListStateTransitions(ctx, StateTransitionsRequest{WorkItemRef: item, WorkItemType: "issue", UserKey: "user"})
@@ -201,7 +201,7 @@ func TestWriteCommandsRequireApprovalAndSerializeParameters(t *testing.T) {
 	item := WorkItemRef{ProjectKey: "proj", WorkItemID: "42"}
 	target := gateway.ResolutionTarget{MeegleProjectKey: item.ProjectKey, MeegleWorkItemID: item.WorkItemID}
 	node := NodeTransitionRequest{WorkItemRef: item, NodeID: "verify", Action: "confirm"}
-	fields := []FieldUpdate{{FieldKey: "resolution_reason", FieldValue: "Fixed\nverified"}}
+	fields := []FieldUpdate{{FieldKey: "field_3329ac", FieldValue: "Root cause"}, {FieldKey: "field_9d1ca1", FieldValue: "Fixed\nverified"}}
 	calls := 0
 	client := New("meegle", runnerFunc(func(_ context.Context, binary string, args ...string) ([]byte, []byte, error) {
 		calls++
@@ -209,7 +209,7 @@ func TestWriteCommandsRequireApprovalAndSerializeParameters(t *testing.T) {
 		case 1:
 			assertCommand(t, binary, args, "workflow", "transition-state", `{"project_key":"proj","work_item_id":"42","transition_id":"resolved"}`)
 		case 2:
-			assertCommand(t, binary, args, "workitem", "update", `{"project_key":"proj","work_item_id":"42","fields":[{"field_key":"resolution_reason","field_value":"Fixed\nverified"}]}`)
+			assertCommand(t, binary, args, "workitem", "update", `{"project_key":"proj","work_item_id":"42","fields":[{"field_key":"field_3329ac","field_value":"Root cause"},{"field_key":"field_9d1ca1","field_value":"Fixed\nverified"}]}`)
 		case 3:
 			assertCommand(t, binary, args, "workflow", "transition", `{"project_key":"proj","work_item_id":"42","node_id":"verify","action":"confirm"}`)
 		default:

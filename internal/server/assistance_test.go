@@ -94,7 +94,7 @@ func TestAssistOnlyHTTPAndSSE(t *testing.T) {
 		t.Fatalf("unlinked %+v", unlinked)
 	}
 	for route, extra := range map[string]string{
-		"triage": "", "dispatch-fix": "", "move": `,"targetColumn":"fixing"`, "resolve": `,"resolutionReason":"fixed","replyInChat":false`,
+		"triage": "", "dispatch-fix": "", "move": `,"targetColumn":"fixing"`, "resolve": `,"rootCause":"cause","solution":"fixed","replyInChat":false`,
 		"workitems/link": `,"workspacePath":"/tmp","workItemId":"w"`, "workitems/unlink": `,"workspacePath":"/tmp","workItemId":"w"`,
 	} {
 		resp := post(t, b, "/api/bugs/"+route, fmt.Sprintf(`{"bugId":%q%s}`, card.ID, extra), 400)

@@ -81,8 +81,11 @@ type BugCard struct {
 	HandoffDraft          string             `json:"handoffDraft"`
 	DecisionQuestions     []string           `json:"decisionQuestions"`
 	VerifyGuide           string             `json:"verifyGuide"`
-	ResolutionReasonDraft string             `json:"resolutionReasonDraft"`
-	ResolutionReasonFinal string             `json:"resolutionReasonFinal"`
+	RootCauseDraft        string             `json:"rootCauseDraft"`
+	SolutionDraft         string             `json:"solutionDraft"`
+	RootCauseFinal        string             `json:"rootCauseFinal"`
+	SolutionFinal         string             `json:"solutionFinal"`
+	ResolutionReasonFinal string             `json:"resolutionReasonFinal,omitempty"`
 	ExternalSyncStatus    ExternalSyncStatus `json:"externalSyncStatus"`
 	ExternalSyncError     string             `json:"externalSyncError"`
 	WorkspaceRoot         string             `json:"workspaceRoot"`
@@ -112,11 +115,14 @@ const cardFields = `source_type, source_chat_id, source_message_id,
     meegle_work_item_id, meegle_url, title, description, reporter,
     column_status, boundary_verdict, boundary_reason, triage_summary,
     evidence_refs, handoff_draft, decision_questions, verify_guide,
-    resolution_reason_draft, resolution_reason_final, external_sync_status, external_sync_error, workspace_root, matched_repos, assist_only, operator_names`
-const cardPlaceholders = `?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?`
-const cardColumns = `id, ` + cardFields + `, created_at, updated_at`
-const insertCard = `INSERT INTO bug_cards (` + cardFields + `, created_at, updated_at, id)
-        VALUES (` + cardPlaceholders + `, ?, ?, ?)`
+    root_cause_draft, solution_draft, root_cause_final, solution_final, external_sync_status, external_sync_error, workspace_root, matched_repos, assist_only, operator_names`
+const cardPlaceholders = `?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?`
+
+// Legacy combined text is display-only for cards resolved before the split.
+const cardColumns = `id, ` + cardFields + `, created_at, updated_at,
+    CASE WHEN column_status='resolved' AND root_cause_final='' AND solution_final='' THEN resolution_reason_final ELSE '' END`
+const insertCard = `INSERT INTO bug_cards (` + cardFields + `, created_at, updated_at, id, resolution_reason_draft, resolution_reason_final)
+        VALUES (` + cardPlaceholders + `, ?, ?, ?, '', '')`
 const updateCard = `UPDATE bug_cards SET (` + cardFields + `, updated_at) = (` + cardPlaceholders + `, ?) WHERE id = ?`
 const mutableCardCondition = ` AND assist_only = 0 AND column_status <> ? AND external_sync_status <> ?`
 
@@ -290,6 +296,8 @@ func (s *Store) UpsertMeegleBugCard(ctx context.Context, card BugCard) (created,
         boundary_reason=CASE WHEN assist_only<>?1 THEN '' ELSE boundary_reason END,
         external_sync_status=CASE WHEN assist_only<>?1 THEN 'not_synced' ELSE external_sync_status END,
         external_sync_error=CASE WHEN assist_only<>?1 THEN '' ELSE external_sync_error END,
+        root_cause_final=CASE WHEN assist_only<>?1 THEN '' ELSE root_cause_final END,
+        solution_final=CASE WHEN assist_only<>?1 THEN '' ELSE solution_final END,
         resolution_reason_final=CASE WHEN assist_only<>?1 THEN '' ELSE resolution_reason_final END
         WHERE meegle_project_key=?4 AND meegle_work_item_id=?5 AND external_sync_status<>'syncing'
         AND (assist_only<>?1 OR operator_names<>?2)`, card.AssistOnly, jsonStrings(card.CurrentOperatorNames), updatedAt, card.MeegleProjectKey, card.MeegleWorkItemID)
@@ -370,25 +378,24 @@ func (s *Store) StartBugResolution(ctx context.Context, id string) error {
 
 func (s *Store) FinishBugResolution(ctx context.Context, card BugCard) error {
 	return s.execExisting(ctx, `UPDATE bug_cards
-        SET column_status = ?, external_sync_status = ?, external_sync_error = ?, resolution_reason_final = ?, updated_at = ?
+        SET column_status = ?, external_sync_status = ?, external_sync_error = ?, root_cause_final = ?, solution_final = ?, updated_at = ?
         WHERE id = ? AND external_sync_status = ?`,
-		ColumnResolved, card.ExternalSyncStatus, card.ExternalSyncError, card.ResolutionReasonFinal, time.Now().UTC(), card.ID, SyncInProgress)
+		ColumnResolved, card.ExternalSyncStatus, card.ExternalSyncError, card.RootCauseFinal, card.SolutionFinal, time.Now().UTC(), card.ID, SyncInProgress)
 }
 
-func (s *Store) MarkBugResolvedFromUpstream(ctx context.Context, id, note string) (bool, error) {
+func (s *Store) MarkBugResolvedFromUpstream(ctx context.Context, id string) (bool, error) {
 	count, err := s.changedRows(ctx, `UPDATE bug_cards
         SET column_status = ?, external_sync_status = ?, external_sync_error = '',
-            resolution_reason_final = CASE WHEN resolution_reason_final = '' THEN ? ELSE resolution_reason_final END,
             updated_at = ?
         WHERE id = ? AND external_sync_status <> ? AND (column_status <> ? OR external_sync_status = ?)`,
-		ColumnResolved, SyncSynced, note, time.Now().UTC(), id, SyncInProgress, ColumnResolved, SyncFailed)
+		ColumnResolved, SyncSynced, time.Now().UTC(), id, SyncInProgress, ColumnResolved, SyncFailed)
 	return count > 0, err
 }
 
 func (s *Store) ReopenBugFromUpstream(ctx context.Context, id string) (bool, error) {
 	count, err := s.changedRows(ctx, `UPDATE bug_cards
         SET column_status = ?, boundary_verdict = ?, external_sync_status = ?, external_sync_error = '',
-            resolution_reason_final = '', updated_at = ?
+            root_cause_final = '', solution_final = '', resolution_reason_final = '', updated_at = ?
         WHERE id = ? AND column_status = ? AND external_sync_status <> ?`,
 		ColumnTriaging, BoundaryUnknown, SyncNotSynced, time.Now().UTC(), id, ColumnResolved, SyncInProgress)
 	return count > 0, err
@@ -427,7 +434,7 @@ func cardArgs(card BugCard) []any {
 		card.MeegleWorkItemID, card.MeegleURL, card.Title, card.Description, card.Reporter,
 		card.ColumnStatus, card.BoundaryVerdict, card.BoundaryReason, card.TriageSummary,
 		jsonStrings(card.EvidenceRefs), card.HandoffDraft, jsonStrings(card.DecisionQuestions), card.VerifyGuide,
-		card.ResolutionReasonDraft, card.ResolutionReasonFinal, card.ExternalSyncStatus, card.ExternalSyncError, card.WorkspaceRoot,
+		card.RootCauseDraft, card.SolutionDraft, card.RootCauseFinal, card.SolutionFinal, card.ExternalSyncStatus, card.ExternalSyncError, card.WorkspaceRoot,
 		jsonArray[BugMatchedRepo](card.MatchedRepos), card.AssistOnly, jsonStrings(card.CurrentOperatorNames),
 	}
 }
@@ -439,8 +446,8 @@ func scanBugCard(row scanner) (BugCard, error) {
 		&card.MeegleWorkItemID, &card.MeegleURL, &card.Title, &card.Description, &card.Reporter,
 		&card.ColumnStatus, &card.BoundaryVerdict, &card.BoundaryReason, &card.TriageSummary,
 		(*jsonStrings)(&card.EvidenceRefs), &card.HandoffDraft, (*jsonStrings)(&card.DecisionQuestions), &card.VerifyGuide,
-		&card.ResolutionReasonDraft, &card.ResolutionReasonFinal, &card.ExternalSyncStatus, &card.ExternalSyncError, &card.WorkspaceRoot,
-		(*jsonArray[BugMatchedRepo])(&card.MatchedRepos), &card.AssistOnly, (*jsonStrings)(&card.CurrentOperatorNames), &card.CreatedAt, &card.UpdatedAt)
+		&card.RootCauseDraft, &card.SolutionDraft, &card.RootCauseFinal, &card.SolutionFinal, &card.ExternalSyncStatus, &card.ExternalSyncError, &card.WorkspaceRoot,
+		(*jsonArray[BugMatchedRepo])(&card.MatchedRepos), &card.AssistOnly, (*jsonStrings)(&card.CurrentOperatorNames), &card.CreatedAt, &card.UpdatedAt, &card.ResolutionReasonFinal)
 	card.normalizeArrays()
 	card.CreatedAt = card.CreatedAt.UTC()
 	card.UpdatedAt = card.UpdatedAt.UTC()
@@ -453,8 +460,14 @@ func (s *Store) RecordBugTriage(ctx context.Context, card BugCard, explicit bool
 	card.normalizeArrays()
 	return scanBugCard(s.db.QueryRowContext(ctx, `UPDATE bug_cards SET
  boundary_verdict=?, triage_summary=?, boundary_reason=?, evidence_refs=?, decision_questions=?, matched_repos=?, handoff_draft=?,
- column_status=CASE WHEN assist_only OR (column_status='resolved' AND NOT ?) THEN column_status ELSE ? END,
+ root_cause_draft=COALESCE(NULLIF(?,''),root_cause_draft), solution_draft=COALESCE(NULLIF(?,''),solution_draft),
+ root_cause_final=CASE WHEN NOT assist_only AND column_status='resolved' AND :explicit THEN '' ELSE root_cause_final END,
+ solution_final=CASE WHEN NOT assist_only AND column_status='resolved' AND :explicit THEN '' ELSE solution_final END,
+ resolution_reason_final=CASE WHEN NOT assist_only AND column_status='resolved' AND :explicit THEN '' ELSE resolution_reason_final END,
+ external_sync_error=CASE WHEN NOT assist_only AND column_status='resolved' AND :explicit THEN '' ELSE external_sync_error END,
+ external_sync_status=CASE WHEN NOT assist_only AND column_status='resolved' AND :explicit THEN 'not_synced' ELSE external_sync_status END,
+ column_status=CASE WHEN assist_only OR (column_status='resolved' AND NOT :explicit) THEN column_status ELSE ? END,
  updated_at=? WHERE id=? AND external_sync_status<>'syncing' RETURNING `+cardColumns,
 		card.BoundaryVerdict, card.TriageSummary, card.BoundaryReason, jsonStrings(card.EvidenceRefs), jsonStrings(card.DecisionQuestions),
-		jsonArray[BugMatchedRepo](card.MatchedRepos), card.HandoffDraft, explicit, card.ColumnStatus, time.Now().UTC(), card.ID))
+		jsonArray[BugMatchedRepo](card.MatchedRepos), card.HandoffDraft, card.RootCauseDraft, card.SolutionDraft, sql.Named("explicit", explicit), card.ColumnStatus, time.Now().UTC(), card.ID))
 }

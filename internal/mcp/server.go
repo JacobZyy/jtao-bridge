@@ -46,7 +46,7 @@ func newServer(bridge *server.Bridge) *sdk.Server {
 		Name: "bug_triage", Description: "Requeue a bug for triage by bugId and reset its boundary verdict to unknown.",
 	}, bridge.Triage)
 	addTool(s, &sdk.Tool{
-		Name: "bug_record_triage", Description: "Save local triage findings without dispatch or external writes. Use in_scope_frontend, out_of_scope_backend, needs_human or unknown.",
+		Name: "bug_record_triage", Description: "Save local findings including rootCauseDraft and solutionDraft without dispatch or external writes. Only humans can resolve bugs. Use in_scope_frontend, out_of_scope_backend, needs_human or unknown.",
 		InputSchema: mustRecordTriageInputSchema(),
 	}, bridge.RecordTriageResult)
 	addTool(s, &sdk.Tool{

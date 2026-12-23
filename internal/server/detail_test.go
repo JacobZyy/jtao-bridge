@@ -60,129 +60,63 @@ func TestBugReadEndpointsRequireLocalIDAndSkipUnlinkedCards(t *testing.T) {
 	}
 }
 
-func TestResolveFieldsReturnsUnfinishedFieldsForFailedSync(t *testing.T) {
+func resolveMetadata(op string, category bool) []byte {
+	switch op {
+	case "list-state-required":
+		if category {
+			return []byte(`{"data":{"form_items":[{"key":"category","current_value":"layout"}]}}`)
+		}
+		return []byte(`{"data":{"form_items":[]}}`)
+	case "meta-fields":
+		return []byte(`{"data":{"list":[{"field_key":"fix_key","field_name":"Solution","field_type":"multi-text"},{"field_key":"cause_key","field_name":"Root Cause","field_type":"multi-text"},{"field_key":"category","field_name":"Category","field_type":"tree-select","option":[{"option_id":"leaf-1","option_name":"Layout"}]}]}}`)
+	}
+	return nil
+}
+
+func TestResolveFieldsProjectCacheAndLiveRequirements(t *testing.T) {
 	b := bridgeFixture(t)
-	addCard(t, b, store.BugCard{
-		ID: "bug", MeegleProjectKey: "frontend", MeegleWorkItemID: "42",
-		ColumnStatus: store.ColumnResolved, ExternalSyncStatus: store.SyncFailed,
-	})
+	addCard(t, b, store.BugCard{ID: "bug", MeegleProjectKey: "frontend", MeegleWorkItemID: "42", ColumnStatus: store.ColumnResolved, ExternalSyncStatus: store.SyncFailed})
 	addCard(t, b, store.BugCard{ID: "other", MeegleProjectKey: "frontend", MeegleWorkItemID: "43"})
-	var calls []string
-	b.meegle = meegle.New("", testRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
-		command := strings.Join(args[:2], " ")
-		calls = append(calls, command)
-		switch command {
-		case "workflow list-state-required":
-			flags := strings.Join(args[2:], " ")
-			for _, want := range []string{"--project-key frontend", "--work-item-id 42", "--state-key RESOLVED", "--mode unfinished"} {
-				if !strings.Contains(flags, want) {
-					t.Fatalf("missing %q in %s", want, flags)
-				}
-			}
-			return []byte(`{"data":{"form_items":[
-				{"class":"field","key":"category","current_value":"layout"},
-				{"class":"field","key":"notes","finished":true}
-			]}}`), nil, nil
-		case "workitem meta-fields":
-			return []byte(`{"data":{"list":[{"field_key":"category","field_name":"Category","field_type":"tree-select",
-				"option":[{"option_id":"ui","option_name":"UI","children":[{"option_id":"layout","option_name":"Layout"}]}]}]}}`), nil, nil
-		default:
-			t.Fatalf("unexpected command %v", args)
-			return nil, nil, nil
-		}
-	}))
-	w := request(t, b, "GET", "/api/bugs/resolve-fields?bugId=bug", "", http.StatusOK)
-	assertWireJSON(t, w.Body.Bytes(), `{
-		"ok":true,"bugId":"bug","targetStateKey":"RESOLVED","targetStateName":"已解决",
-		"fields":[{"fieldKey":"category","fieldName":"Category","fieldType":"tree-select","currentValue":"layout",
-			"required":true,"options":[{"id":"ui","label":"UI","children":[{"id":"layout","label":"Layout","children":[]}]}]}]
-	}`)
-	if !slices.Equal(calls, []string{"workflow list-state-required", "workitem meta-fields"}) {
-		t.Fatalf("discovery calls = %v", calls)
-	}
-	data, err := b.db.GetResolveFieldsCache(t.Context(), "frontend", "RESOLVED")
-	if err != nil || strings.Contains(string(data), "currentValue") {
-		t.Fatalf("stored schema = %s, err = %v", data, err)
-	}
-
-	calls = nil
-	for _, id := range []string{"bug", "other"} {
-		w := request(t, b, "GET", "/api/bugs/resolve-fields?bugId="+id, "", http.StatusOK)
-		assertWireJSON(t, w.Body.Bytes(), `{
-			"ok":true,"cached":true,"bugId":"`+id+`","targetStateKey":"RESOLVED","targetStateName":"已解决",
-			"fields":[{"fieldKey":"category","fieldName":"Category","fieldType":"tree-select","currentValue":"",
-				"required":true,"options":[{"id":"ui","label":"UI","children":[{"id":"layout","label":"Layout","children":[]}]}]}]
-		}`)
-	}
-	if len(calls) != 0 {
-		t.Fatalf("cache hits ran Meegle commands %v", calls)
-	}
-}
-
-func TestResolveFieldsRefreshReplacesCacheOnlyOnSuccess(t *testing.T) {
-	b := bridgeFixture(t)
-	addCard(t, b, store.BugCard{ID: "bug", MeegleProjectKey: "frontend", MeegleWorkItemID: "42"})
-	const path = "/api/bugs/resolve-fields?bugId=bug"
-	calls := 0
-	b.meegle = meegle.New("", testRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
-		calls++
-		switch strings.Join(args[:2], " ") {
-		case "workflow list-state-required":
-			switch calls {
-			case 1:
-				return []byte(`{"data":{"form_items":[]}}`), nil, nil
-			case 2:
-				return []byte(`{"data":{"form_items":[{"key":"notes","current_value":"draft"}]}}`), nil, nil
-			default:
-				return nil, nil, errors.New("offline")
-			}
-		case "workitem meta-fields":
-			return []byte(`{"data":{"list":[{"field_key":"notes","field_name":"Notes","field_type":"text"}]}}`), nil, nil
-		default:
-			t.Fatalf("unexpected command %v", args)
-			return nil, nil, nil
-		}
-	}))
-	get := func(query string) BugResolveFieldsResponse {
-		return responseAs[BugResolveFieldsResponse](t, request(t, b, "GET", path+query, "", http.StatusOK))
-	}
-	if got := get(""); got.Cached || got.Fields == nil || len(got.Fields) != 0 || calls != 1 {
-		t.Fatalf("initial discovery = %+v, calls = %d", got, calls)
-	}
-	if got := get("&refresh=0"); !got.Cached || got.Fields == nil || len(got.Fields) != 0 || calls != 1 {
-		t.Fatalf("empty schema hit = %+v, calls = %d", got, calls)
-	}
-	if got := get("&refresh=1"); got.Cached || len(got.Fields) != 1 || got.Fields[0].CurrentValue != "draft" || calls != 3 {
-		t.Fatalf("refreshed schema = %+v, calls = %d", got, calls)
-	}
-	request(t, b, "GET", path+"&refresh=true", "", http.StatusBadGateway)
-	if got := get(""); !got.Cached || len(got.Fields) != 1 || got.Fields[0].FieldKey != "notes" || got.Fields[0].CurrentValue != "" || calls != 4 {
-		t.Fatalf("cache after failed refresh = %+v, calls = %d", got, calls)
-	}
-}
-
-func TestOverviewReadsResolveFieldsByProjectWithoutMeegle(t *testing.T) {
-	b := bridgeFixture(t)
-	b.meegle = meegle.New("", testRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
-		t.Fatalf("overview ran Meegle command %v", args)
-		return nil, nil, nil
-	}))
-	for _, entry := range []struct{ project, state, data string }{
-		{"frontend", "RESOLVED", `[{"fieldKey":"notes","fieldName":"Notes","fieldType":"text","required":true,"options":[]}]`},
-		{"backend", "RESOLVED", "[]"},
-		{"other", "CLOSED", "[]"},
-		{"broken", "RESOLVED", "invalid"},
-	} {
-		if err := b.db.UpsertResolveFieldsCache(t.Context(), entry.project, entry.state, []byte(entry.data)); err != nil {
+	for project, data := range map[string]string{"frontend": `[{"fieldKey":"old"}]`, "empty": "[]", "broken": "invalid"} {
+		if err := b.db.UpsertResolveFieldsCache(t.Context(), project, "RESOLVED", []byte(data)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	w := request(t, b, "GET", "/api/bugs/overview", "", http.StatusOK)
-	raw := responseAs[map[string]json.RawMessage](t, w)
-	assertWireJSON(t, raw["resolveFieldsByProject"], `{
-		"frontend":[{"fieldKey":"notes","fieldName":"Notes","fieldType":"text","required":true,"currentValue":"","options":[]}],
-		"backend":[]
-	}`)
+	fail := false
+	b.meegle = meegle.New("", testRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		if fail {
+			return nil, nil, errors.New("offline")
+		}
+		data := resolveMetadata(args[1], slices.Contains(args, "42"))
+		if data == nil {
+			t.Fatalf("unexpected command %v", args)
+		}
+		return data, nil, nil
+	}))
+	const path = "/api/bugs/resolve-fields?bugId="
+	get := func(id string) BugResolveFieldsResponse {
+		return responseAs[BugResolveFieldsResponse](t, request(t, b, "GET", path+id, "", 200))
+	}
+	got := get("bug")
+	if got.Cached || len(got.Fields) != 3 || got.Fields[2].CurrentValue != "layout" || got.Fields[2].Options[0].ID != "leaf-1" {
+		t.Fatalf("initial %+v", got)
+	}
+	if got = get("other"); !got.Cached || len(got.Fields) != 2 || got.Fields[0].FieldKey != "cause_key" || got.Fields[1].FieldKey != "fix_key" {
+		t.Fatalf("other %+v", got)
+	}
+	if got = get("bug&refresh=1"); got.Cached || len(got.Fields) != 3 {
+		t.Fatalf("refresh %+v", got)
+	}
+	fail = true
+	request(t, b, "GET", path+"bug&refresh=true", "", 502)
+	data, err := b.db.GetResolveFieldsCache(t.Context(), "frontend", "RESOLVED")
+	if err != nil || strings.Contains(string(data), "category") || strings.Contains(string(data), "currentValue") {
+		t.Fatalf("cache %s %v", data, err)
+	}
+	snapshot := responseAs[BugOverviewSnapshot](t, request(t, b, "GET", "/api/bugs/overview", "", 200))
+	if len(snapshot.ResolveFieldsByProject) != 1 || len(snapshot.ResolveFieldsByProject["frontend"]) != 2 {
+		t.Fatalf("overview %+v", snapshot.ResolveFieldsByProject)
+	}
 }
 
 func TestBugDetailIncludesLinksAndNormalizedWorkItem(t *testing.T) {

@@ -117,7 +117,11 @@ func (e *Engine) reconcileCard(ctx context.Context, id string) (bool, error) {
 		markMergePending(&card, *pending)
 	} else if failedItem == "" {
 		card.ColumnStatus = store.ColumnPendingVerify
-		card.VerifyGuide, card.ResolutionReasonDraft = verificationDrafts(card, links, statuses)
+		guide, solution := verificationDrafts(card, links, statuses)
+		card.VerifyGuide = guide
+		if solution != "" {
+			card.SolutionDraft = solution
+		}
 	} else {
 		markWorkNeedsHuman(&card, failedItem, "Can you review the linked jtao work item and confirm what remains?")
 	}
@@ -128,9 +132,8 @@ func (e *Engine) reconcileCard(ctx context.Context, id string) (bool, error) {
 }
 
 func verificationDrafts(card store.BugCard, links []store.BugWorkItemLink, statuses []jtaocli.WorkStatus) (string, string) {
-	var guide, reason strings.Builder
+	var guide, solution strings.Builder
 	fmt.Fprintf(&guide, "Repeat the original reproduction steps for %q and confirm the reported symptom is gone.", card.Title)
-	reason.WriteString("The linked jtao work passed its completion checks.")
 	for i, link := range links {
 		fmt.Fprintf(&guide, "\nReview the verification evidence for %s in %s.", link.WorkItemID, link.WorkspacePath)
 		if link.CommitHash != "" && link.Branch != "" {
@@ -138,13 +141,12 @@ func verificationDrafts(card store.BugCard, links []store.BugWorkItemLink, statu
 		} else if link.CommitHash != "" {
 			fmt.Fprintf(&guide, " Verify commit %s.", link.CommitHash)
 		}
-		fmt.Fprintf(&reason, "\n%s", link.WorkItemID)
 		for _, node := range statuses[i].WorkItem.Nodes {
 			if node.Status != "done" || node.Handoff == nil {
 				continue
 			}
 			if summary := strings.TrimSpace(node.Handoff.Summary); summary != "" {
-				fmt.Fprintf(&reason, "\n- %s", summary)
+				fmt.Fprintf(&solution, "%s — %s\n", link.WorkItemID, summary)
 			}
 			for _, step := range node.Handoff.NextSteps {
 				if step = strings.TrimSpace(step); step != "" {
@@ -153,5 +155,5 @@ func verificationDrafts(card store.BugCard, links []store.BugWorkItemLink, statu
 			}
 		}
 	}
-	return guide.String(), reason.String()
+	return guide.String(), strings.TrimSpace(solution.String())
 }

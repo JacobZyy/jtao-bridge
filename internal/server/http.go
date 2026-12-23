@@ -138,6 +138,10 @@ func (b *Bridge) resolveBug(w http.ResponseWriter, r *http.Request) {
 	}
 	req := input.ResolveRequest
 	req.ReplyInChat = *input.ReplyInChat
+	if err := req.Validate(); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
 	resolver := b.Resolver()
 	target, err := resolver.ResolutionTarget(r.Context(), req)
 	if err != nil {

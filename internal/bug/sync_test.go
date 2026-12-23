@@ -263,7 +263,8 @@ func TestSyncSkipsHistoricalBugsAndQueuesReopenedAndOpenCards(t *testing.T) {
 		if id == "resolved" {
 			card.ColumnStatus = store.ColumnResolved
 			card.BoundaryVerdict = store.BoundaryOutOfScopeBackend
-			card.ResolutionReasonFinal = "Previous fix"
+			card.RootCauseFinal = "Previous cause"
+			card.SolutionFinal = "Previous fix"
 			card.ExternalSyncStatus = store.SyncFailed
 			card.ExternalSyncError = "Old error"
 		}
@@ -303,7 +304,7 @@ func TestSyncSkipsHistoricalBugsAndQueuesReopenedAndOpenCards(t *testing.T) {
 			}
 		case "resolved":
 			if card.ColumnStatus != store.ColumnTriaging || card.BoundaryVerdict != store.BoundaryUnknown ||
-				card.Title != "Reopened" || card.ResolutionReasonFinal != "" ||
+				card.RootCauseFinal != "" || card.Title != "Reopened" || card.SolutionFinal != "" ||
 				card.ExternalSyncStatus != store.SyncNotSynced || card.ExternalSyncError != "" {
 				t.Errorf("reopened local card = %+v", card)
 			}
@@ -326,8 +327,8 @@ func TestSyncResolvesListedAndReassignedBugs(t *testing.T) {
 		column                     store.ColumnStatus
 		key, name, previous, final string
 	}{
-		{store.ColumnNeedsHuman, "RESOLVED", "已解决", "", "Synced from Feishu Project (已解决)"},
-		{store.ColumnTriaging, "CLOSED", "", "", "Synced from Feishu Project (CLOSED)"},
+		{store.ColumnNeedsHuman, "RESOLVED", "已解决", "", ""},
+		{store.ColumnTriaging, "CLOSED", "", "", ""},
 		{store.ColumnPendingVerify, "custom", "已解决", "Confirmed fix", "Confirmed fix"},
 	} {
 		for _, via := range []string{"MQL", "get"} {
@@ -338,7 +339,7 @@ func TestSyncResolvesListedAndReassignedBugs(t *testing.T) {
 				card := store.BugCard{
 					ID: "local", Title: "Original", SourceType: store.SourceMeegle,
 					MeegleProjectKey: ref.ProjectKey, MeegleWorkItemID: ref.WorkItemID, ColumnStatus: tc.column,
-					ExternalSyncStatus: store.SyncFailed, ExternalSyncError: "Stale error", ResolutionReasonFinal: tc.previous,
+					ExternalSyncStatus: store.SyncFailed, ExternalSyncError: "Stale error", SolutionFinal: tc.previous,
 				}
 				if err := engine.db.CreateBugCard(t.Context(), card); err != nil {
 					t.Fatal(err)
@@ -366,7 +367,7 @@ func TestSyncResolvesListedAndReassignedBugs(t *testing.T) {
 				}
 				got := onlyCard(t, engine)
 				if got.ID != card.ID || got.Title != card.Title || got.ColumnStatus != store.ColumnResolved ||
-					got.ExternalSyncStatus != store.SyncSynced || got.ExternalSyncError != "" || got.ResolutionReasonFinal != tc.final {
+					got.ExternalSyncStatus != store.SyncSynced || got.ExternalSyncError != "" || got.SolutionFinal != tc.final {
 					t.Fatalf("resolved card = %+v", got)
 				}
 				summary, err = engine.SyncMeegle(t.Context(), req, source)
@@ -469,26 +470,26 @@ func TestSyncClearsResolvedSyncFailedWhenUpstreamTerminal(t *testing.T) {
 	project := cfg.Projects[0]
 	for _, card := range []store.BugCard{
 		{
-			ID:                    "resolved-upstream",
-			Title:                 "Already resolved in Meegle",
-			SourceType:            store.SourceMeegle,
-			ColumnStatus:          store.ColumnResolved,
-			MeegleProjectKey:      project.MeegleProjectKey,
-			MeegleWorkItemID:      "101",
-			ExternalSyncStatus:    store.SyncFailed,
-			ExternalSyncError:     "ErrFieldRequired",
-			ResolutionReasonFinal: "Root cause fixed",
+			ID:                 "resolved-upstream",
+			Title:              "Already resolved in Meegle",
+			SourceType:         store.SourceMeegle,
+			ColumnStatus:       store.ColumnResolved,
+			MeegleProjectKey:   project.MeegleProjectKey,
+			MeegleWorkItemID:   "101",
+			ExternalSyncStatus: store.SyncFailed,
+			ExternalSyncError:  "ErrFieldRequired",
+			SolutionFinal:      "Root cause fixed",
 		},
 		{
-			ID:                    "still-open-upstream",
-			Title:                 "Still open in Meegle",
-			SourceType:            store.SourceMeegle,
-			ColumnStatus:          store.ColumnResolved,
-			MeegleProjectKey:      project.MeegleProjectKey,
-			MeegleWorkItemID:      "102",
-			ExternalSyncStatus:    store.SyncFailed,
-			ExternalSyncError:     "ErrFieldRequired",
-			ResolutionReasonFinal: "Pending retry",
+			ID:                 "still-open-upstream",
+			Title:              "Still open in Meegle",
+			SourceType:         store.SourceMeegle,
+			ColumnStatus:       store.ColumnResolved,
+			MeegleProjectKey:   project.MeegleProjectKey,
+			MeegleWorkItemID:   "102",
+			ExternalSyncStatus: store.SyncFailed,
+			ExternalSyncError:  "ErrFieldRequired",
+			RootCauseFinal:     "cause", SolutionFinal: "Pending retry",
 		},
 	} {
 		if err := engine.db.CreateBugCard(t.Context(), card); err != nil {
@@ -507,12 +508,12 @@ func TestSyncClearsResolvedSyncFailedWhenUpstreamTerminal(t *testing.T) {
 	}
 	cleared, err := engine.db.GetBugCard(t.Context(), "resolved-upstream")
 	if err != nil || cleared.ColumnStatus != store.ColumnResolved || cleared.ExternalSyncStatus != store.SyncSynced ||
-		cleared.ExternalSyncError != "" || cleared.ResolutionReasonFinal != "Root cause fixed" {
+		cleared.ExternalSyncError != "" || cleared.SolutionFinal != "Root cause fixed" {
 		t.Fatalf("cleared card = %+v, %v", cleared, err)
 	}
 	stillFailed, err := engine.db.GetBugCard(t.Context(), "still-open-upstream")
 	if err != nil || stillFailed.ColumnStatus != store.ColumnResolved || stillFailed.ExternalSyncStatus != store.SyncFailed ||
-		stillFailed.ExternalSyncError != "ErrFieldRequired" {
+		stillFailed.ExternalSyncError != "ErrFieldRequired" || stillFailed.RootCauseFinal != "cause" || stillFailed.SolutionFinal != "Pending retry" {
 		t.Fatalf("still-open card = %+v, %v", stillFailed, err)
 	}
 }
@@ -616,11 +617,11 @@ func TestSyncMissingWorkItem(t *testing.T) {
 				return
 			}
 			if card.ColumnStatus != store.ColumnResolved || card.ExternalSyncStatus != store.SyncSynced ||
-				card.ResolutionReasonFinal != "飞书侧已删除或移走" || summary.Updated != 2 || len(summary.Errors) != 0 {
+				card.SolutionFinal != "" || summary.Updated != 2 || len(summary.Errors) != 0 {
 				t.Fatalf("card = %+v, sync = %+v", card, summary)
 			}
 			log, err := engine.db.LatestAuditLog(ctx, "resolve_meegle_work_item_not_found")
-			if err != nil || log.BugID != card.ID || log.Details != card.ResolutionReasonFinal {
+			if err != nil || log.BugID != card.ID || log.Details != "飞书侧已删除或移走" {
 				t.Fatalf("audit = %+v, %v", log, err)
 			}
 			summary, err = engine.SyncMeegle(ctx, req, source)

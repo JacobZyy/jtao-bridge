@@ -22,7 +22,6 @@ CREATE TABLE IF NOT EXISTS bug_projects (
     api_client_paths TEXT NOT NULL,
     delivery_mode TEXT NOT NULL,
     meegle_bug_type TEXT NOT NULL,
-    meegle_resolve_field_key TEXT NOT NULL,
     meegle_role_hints TEXT NOT NULL,
     enabled INTEGER NOT NULL,
     archived INTEGER NOT NULL DEFAULT 0
@@ -50,6 +49,10 @@ CREATE TABLE IF NOT EXISTS bug_cards (
     handoff_draft TEXT NOT NULL,
     decision_questions TEXT NOT NULL,
     verify_guide TEXT NOT NULL,
+    root_cause_draft TEXT NOT NULL DEFAULT '',
+    solution_draft TEXT NOT NULL DEFAULT '',
+    root_cause_final TEXT NOT NULL DEFAULT '',
+    solution_final TEXT NOT NULL DEFAULT '',
     resolution_reason_draft TEXT NOT NULL,
     resolution_reason_final TEXT NOT NULL,
     external_sync_status TEXT NOT NULL CHECK (external_sync_status IN ('not_synced', 'syncing', 'synced', 'sync_failed')),

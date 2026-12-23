@@ -234,19 +234,18 @@ func TestEffectiveAllowedChatIDs(t *testing.T) {
 
 func testProject(root string) BugProjectConfig {
 	return BugProjectConfig{
-		ID:                    "frontend",
-		Name:                  "Frontend",
-		MeegleProjectKey:      "frontend_key",
-		FeishuChatIDs:         []string{"oc_project"},
-		WorkspaceRoot:         root,
-		RepoRole:              RepoRoleFrontend,
-		OwnedPaths:            []string{"src/"},
-		APIClientPaths:        []string{"src/api/"},
-		DeliveryMode:          DeliveryModeLocalOnly,
-		MeegleBugType:         "issue",
-		MeegleResolveFieldKey: "resolution_reason",
-		MeegleRoleHints:       []string{"Web UI"},
-		Enabled:               true,
+		ID:               "frontend",
+		Name:             "Frontend",
+		MeegleProjectKey: "frontend_key",
+		FeishuChatIDs:    []string{"oc_project"},
+		WorkspaceRoot:    root,
+		RepoRole:         RepoRoleFrontend,
+		OwnedPaths:       []string{"src/"},
+		APIClientPaths:   []string{"src/api/"},
+		DeliveryMode:     DeliveryModeLocalOnly,
+		MeegleBugType:    "issue",
+		MeegleRoleHints:  []string{"Web UI"},
+		Enabled:          true,
 	}
 }
 

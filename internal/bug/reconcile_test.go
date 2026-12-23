@@ -48,7 +48,7 @@ func TestReconcileRequiresSuccessfulChecksForEveryLink(t *testing.T) {
 			if got.ColumnStatus != tc.column {
 				t.Fatalf("reconciled = %+v, expected %s", got, tc.column)
 			}
-			if got.ExternalSyncStatus != store.SyncNotSynced || got.ResolutionReasonFinal != "" {
+			if got.ExternalSyncStatus != store.SyncNotSynced || got.SolutionFinal != "" {
 				t.Fatalf("reconciliation resolved the card: %+v", got)
 			}
 		})

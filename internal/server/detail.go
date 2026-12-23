@@ -224,34 +224,37 @@ func (b *Bridge) resolveFields(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	refresh := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
+	var pair meegle.ResolveTextFields
 	if !refresh {
 		data, err := b.db.GetResolveFieldsCache(ctx, card.MeegleProjectKey, result.TargetStateKey)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			writeResult(w, nil, err)
 			return
 		}
-		if fields := decodeResolveFieldsCache(data); fields != nil {
-			result.Cached = true
-			result.Fields = fields
-			writeJSON(w, http.StatusOK, result)
-			return
-		}
+		pair, result.Cached = decodeResolveFieldsCache(data)
 	}
 	fields, err := b.meegle.ListUnfinishedResolveFields(ctx, card.MeegleProjectKey, card.MeegleWorkItemID, result.TargetStateKey)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err)
 		return
 	}
-	data, err := marshalResolveFieldSchema(fields)
-	if err == nil {
-		err = b.db.UpsertResolveFieldsCache(ctx, card.MeegleProjectKey, result.TargetStateKey, data)
+	if !result.Cached {
+		pair, err = b.meegle.ProjectResolveTextFields(ctx, card.MeegleProjectKey)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, err)
+			return
+		}
+		data, err := marshalResolveFieldSchema(pair.WithUnfinished(nil))
+		if err == nil {
+			err = b.db.UpsertResolveFieldsCache(ctx, card.MeegleProjectKey, result.TargetStateKey, data)
+		}
+		if err != nil {
+			writeResult(w, nil, err)
+			return
+		}
+		b.notify()
 	}
-	if err != nil {
-		writeResult(w, nil, err)
-		return
-	}
-	b.notify()
-	result.Fields = fields
+	result.Fields = pair.WithUnfinished(fields)
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -274,14 +277,14 @@ func marshalResolveFieldSchema(fields []meegle.ResolveFieldSpec) ([]byte, error)
 	return json.Marshal(schema)
 }
 
-// A missing or malformed entry can be fetched again. An empty array is valid.
-func decodeResolveFieldsCache(data []byte) []meegle.ResolveFieldSpec {
+func decodeResolveFieldsCache(data []byte) (meegle.ResolveTextFields, bool) {
 	var fields []meegle.ResolveFieldSpec
-	if len(data) == 0 || json.Unmarshal(data, &fields) != nil {
-		return nil
+	if json.Unmarshal(data, &fields) != nil || len(fields) != 2 {
+		return meegle.ResolveTextFields{}, false
 	}
 	for i := range fields {
 		fields[i].CurrentValue = ""
 	}
-	return fields
+	pair, err := meegle.IdentifyResolveTextFields(fields)
+	return pair, err == nil
 }

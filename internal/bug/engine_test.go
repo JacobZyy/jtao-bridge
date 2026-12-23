@@ -66,7 +66,7 @@ func engineFixture(t *testing.T, classifier BoundaryClassifier, work WorkItems) 
 		ID: "web", Name: "Web", Enabled: true, MeegleProjectKey: "web_project", MeegleBugType: "issue",
 		FeishuChatIDs: []string{"oc_web"}, RepoRole: config.RepoRoleFrontend, WorkspaceRoot: t.TempDir(),
 		OwnedPaths: []string{"src/"}, APIClientPaths: []string{"src/api/"},
-		DeliveryMode: config.DeliveryModeLocalOnly, MeegleResolveFieldKey: "field_resolution",
+		DeliveryMode: config.DeliveryModeLocalOnly,
 	}}
 	if work == nil {
 		work = workStub{}
@@ -166,7 +166,7 @@ func recordFrontend(t *testing.T, engine *Engine) {
 	if card.ColumnStatus != store.ColumnTriaging || card.BoundaryVerdict != store.BoundaryUnknown {
 		t.Fatalf("expected queued report: %+v", card)
 	}
-	if _, err := engine.RecordTriageResult(t.Context(), RecordTriageResultRequest{BugID: card.ID, BoundaryVerdict: store.BoundaryFrontendLocal, EvidenceRefs: frontendFinding().EvidenceRefs}); err != nil {
+	if _, err := engine.RecordTriageResult(t.Context(), RecordTriageResultRequest{BugID: card.ID, BoundaryVerdict: store.BoundaryFrontendLocal, RootCauseDraft: "Selection cleared", SolutionDraft: "Proposal", EvidenceRefs: frontendFinding().EvidenceRefs}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -243,8 +243,8 @@ func TestDispatchAndReconcileVerifiedWorkItem(t *testing.T) {
 	}
 	card = onlyCard(t, engine)
 	if card.ColumnStatus != store.ColumnPendingVerify || !strings.Contains(card.VerifyGuide, "abc0123 on main") ||
-		!strings.Contains(card.VerifyGuide, "saved selection") || !strings.Contains(card.ResolutionReasonDraft, "Preserved the selected item") ||
-		card.ExternalSyncStatus != store.SyncNotSynced || card.ResolutionReasonFinal != "" {
+		card.RootCauseDraft != "Selection cleared" || strings.Contains(card.SolutionDraft, "saved selection") || !strings.Contains(card.VerifyGuide, "saved selection") || !strings.Contains(card.SolutionDraft, "Preserved the selected item") ||
+		card.ExternalSyncStatus != store.SyncNotSynced || card.SolutionFinal != "" {
 		t.Fatalf("verification card: %+v", card)
 	}
 	if changed, err := engine.ReconcileOnce(t.Context()); err != nil || changed {
@@ -252,7 +252,7 @@ func TestDispatchAndReconcileVerifiedWorkItem(t *testing.T) {
 	}
 	triaged, err := engine.Triage(t.Context(), TriageRequest{BugID: card.ID})
 	if err != nil || triaged.ColumnStatus != store.ColumnTriaging || triaged.BoundaryVerdict != store.BoundaryUnknown || triaged.VerifyGuide != card.VerifyGuide ||
-		triaged.ResolutionReasonDraft != card.ResolutionReasonDraft {
+		triaged.SolutionDraft != card.SolutionDraft {
 		t.Fatalf("re-triaging a verified fix = %+v (%v)", triaged, err)
 	}
 }
@@ -351,7 +351,7 @@ func TestRecordTriageResult(t *testing.T) {
 		if err := e.db.CreateBugCard(ctx, c); err != nil {
 			t.Fatal(err)
 		}
-		req := RecordTriageResultRequest{BugID: c.ID, BoundaryVerdict: tc.verdict, ColumnStatus: tc.explicit, TriageSummary: "summary", BoundaryReason: "reason", HandoffDraft: "draft", EvidenceRefs: []string{"file:x"}, DecisionQuestions: []string{"why?"}, MatchedRepos: []store.BugMatchedRepo{{Name: "web", Branch: "dev"}}}
+		req := RecordTriageResultRequest{BugID: c.ID, BoundaryVerdict: tc.verdict, ColumnStatus: tc.explicit, TriageSummary: "summary", BoundaryReason: "reason", HandoffDraft: "draft", RootCauseDraft: "cause", SolutionDraft: "fix", EvidenceRefs: []string{"file:x"}, DecisionQuestions: []string{"why?"}, MatchedRepos: []store.BugMatchedRepo{{Name: "web", Branch: "dev"}}}
 		got, err := e.RecordTriageResult(ctx, req)
 		if err != nil || got.ColumnStatus != tc.want {
 			t.Fatalf("%s: %+v %v", tc.id, got, err)
@@ -361,11 +361,11 @@ func TestRecordTriageResult(t *testing.T) {
 		if verdict == "in_scope_frontend" {
 			verdict = store.BoundaryFrontendLocal
 		}
-		if err != nil || got.AssistOnly != c.AssistOnly || got.Title != c.Title || got.ColumnStatus != tc.want || got.BoundaryVerdict != verdict || got.TriageSummary != "summary" || got.BoundaryReason != "reason" || got.HandoffDraft != "draft" || !slices.Equal(got.EvidenceRefs, req.EvidenceRefs) || !slices.Equal(got.DecisionQuestions, req.DecisionQuestions) || !slices.Equal(got.MatchedRepos, req.MatchedRepos) {
+		if err != nil || got.AssistOnly != c.AssistOnly || got.Title != c.Title || got.ColumnStatus != tc.want || got.BoundaryVerdict != verdict || got.TriageSummary != "summary" || got.BoundaryReason != "reason" || got.RootCauseDraft != "cause" || got.SolutionDraft != "fix" || got.HandoffDraft != "draft" || !slices.Equal(got.EvidenceRefs, req.EvidenceRefs) || !slices.Equal(got.DecisionQuestions, req.DecisionQuestions) || !slices.Equal(got.MatchedRepos, req.MatchedRepos) {
 			t.Fatalf("stored %+v %v", got, err)
 		}
 	}
-	for _, req := range []RecordTriageResultRequest{{BugID: "absent", BoundaryVerdict: "needs_human"}, {BugID: "frontend", BoundaryVerdict: "bad"}, {BugID: "frontend", BoundaryVerdict: "needs_human", ColumnStatus: "bad"}} {
+	for _, req := range []RecordTriageResultRequest{{BugID: "absent", BoundaryVerdict: "needs_human"}, {BugID: "frontend", BoundaryVerdict: "bad"}, {BugID: "frontend", BoundaryVerdict: "needs_human", ColumnStatus: "bad"}, {BugID: "frontend", BoundaryVerdict: "needs_human", ColumnStatus: store.ColumnResolved}} {
 		if _, err := e.RecordTriageResult(ctx, req); err == nil {
 			t.Fatalf("accepted %+v", req)
 		}

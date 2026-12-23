@@ -30,6 +30,8 @@ type Result struct {
 	MatchedRepos        []store.BugMatchedRepo `json:"matchedRepos,omitempty"`
 	EvidenceRefs        []string               `json:"evidenceRefs"`
 	HandoffDraft        string                 `json:"handoffDraft"`
+	RootCauseDraft      string                 `json:"rootCauseDraft,omitempty"`
+	SolutionDraft       string                 `json:"solutionDraft,omitempty"`
 	DecisionQuestions   []string               `json:"decisionQuestions"`
 }
 

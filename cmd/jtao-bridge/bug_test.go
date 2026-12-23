@@ -177,8 +177,8 @@ func TestBugRecordTriage(t *testing.T) {
 		}
 		return card
 	}
-	got := run("", "--verdict", "needs_human", "--summary", "s", "--reason", "r", "--question", "a", "--question", "b", "--repo", "ui", "--repo", "api", "--evidence", "file:a", "--evidence", "file:b", "--handoff", "draft", "--column", "out_of_scope")
-	if got.TriageSummary != "s" || got.BoundaryReason != "r" || got.ColumnStatus != "out_of_scope" || got.HandoffDraft != "draft" || !slices.Equal(got.DecisionQuestions, []string{"a", "b"}) || !slices.Equal(got.EvidenceRefs, []string{"file:a", "file:b"}) || len(got.MatchedRepos) != 2 || got.MatchedRepos[1].Name != "api" {
+	got := run("", "--verdict", "needs_human", "--summary", "s", "--reason", "r", "--question", "a", "--question", "b", "--repo", "ui", "--repo", "api", "--evidence", "file:a", "--evidence", "file:b", "--root-cause-draft", "cause", "--solution-draft", "fix", "--handoff", "draft", "--column", "out_of_scope")
+	if got.TriageSummary != "s" || got.BoundaryReason != "r" || got.ColumnStatus != "out_of_scope" || got.RootCauseDraft != "cause" || got.SolutionDraft != "fix" || got.HandoffDraft != "draft" || !slices.Equal(got.DecisionQuestions, []string{"a", "b"}) || !slices.Equal(got.EvidenceRefs, []string{"file:a", "file:b"}) || len(got.MatchedRepos) != 2 || got.MatchedRepos[1].Name != "api" {
 		t.Fatalf("%+v", got)
 	}
 	path := filepath.Join(t.TempDir(), "result.json")
@@ -190,5 +190,36 @@ func TestBugRecordTriage(t *testing.T) {
 	}
 	if got = run(`{"bugId":"one","boundaryVerdict":"out_of_scope_backend"}`, "--json", "-"); got.ColumnStatus != "out_of_scope" {
 		t.Fatalf("%+v", got)
+	}
+}
+
+func TestBugResolveRequiresBothValues(t *testing.T) {
+	onboardingFixture(t)
+	db, err := store.Open(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.CreateBugCard(t.Context(), store.BugCard{ID: "one", SourceType: store.SourceManual}); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) error {
+		cmd := newRootCommand(nil)
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetErr(&bytes.Buffer{})
+		cmd.SetArgs(append([]string{"bug", "resolve", "one"}, args...))
+		return cmd.Execute()
+	}
+	for _, args := range [][]string{{"--yes", "--root-cause", "cause"}, {"--yes", "--solution", "fix"}, {"--root-cause", "cause", "--solution", "fix"}} {
+		if err := run(args...); err == nil {
+			t.Fatalf("accepted %v", args)
+		}
+	}
+	if err := run("--yes", "--root-cause", " cause ", "--solution", " fix "); err != nil {
+		t.Fatal(err)
+	}
+	card, err := db.GetBugCard(t.Context(), "one")
+	if err != nil || card.RootCauseFinal != "cause" || card.SolutionFinal != "fix" {
+		t.Fatalf("%+v %v", card, err)
 	}
 }

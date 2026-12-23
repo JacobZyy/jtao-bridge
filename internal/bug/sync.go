@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/JacobZyy/jtao-bridge/internal/boundary"
@@ -241,7 +240,7 @@ func (e *Engine) syncMeegleBug(ctx context.Context, project config.BugProjectCon
 	var err error
 	switch {
 	case existing.AssistOnly == assist && existing.ColumnStatus == store.ColumnResolved && existing.ExternalSyncStatus != store.SyncInProgress &&
-		(existing.ExternalSyncStatus != store.SyncFailed || strings.EqualFold(item.StatusKey, "REOPENED")):
+		existing.ExternalSyncStatus != store.SyncFailed:
 		reopened, err = e.db.ReopenBugFromUpstream(ctx, existing.ID)
 	case !assist && existing.ColumnStatus == store.ColumnOutOfScope && existing.ExternalSyncStatus == store.SyncSynced:
 		reopened, err = e.db.ReopenReassignedBugFromUpstream(ctx, existing.ID)

@@ -166,7 +166,7 @@ func recordFrontend(t *testing.T, engine *Engine) {
 	if card.ColumnStatus != store.ColumnTriaging || card.BoundaryVerdict != store.BoundaryUnknown {
 		t.Fatalf("expected queued report: %+v", card)
 	}
-	if _, err := engine.RecordTriageResult(t.Context(), RecordTriageResultRequest{BugID: card.ID, BoundaryVerdict: store.BoundaryFrontendLocal, RootCauseDraft: "Selection cleared", SolutionDraft: "Proposal", EvidenceRefs: frontendFinding().EvidenceRefs}); err != nil {
+	if _, err := engine.RecordTriageResult(t.Context(), RecordTriageResultRequest{BugID: card.ID, BoundaryVerdict: store.BoundaryFrontendLocal, RootCauseDraft: draftPtr("Selection cleared"), SolutionDraft: draftPtr("Proposal"), EvidenceRefs: frontendFinding().EvidenceRefs}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -351,7 +351,7 @@ func TestRecordTriageResult(t *testing.T) {
 		if err := e.db.CreateBugCard(ctx, c); err != nil {
 			t.Fatal(err)
 		}
-		req := RecordTriageResultRequest{BugID: c.ID, BoundaryVerdict: tc.verdict, ColumnStatus: tc.explicit, TriageSummary: "summary", BoundaryReason: "reason", HandoffDraft: "draft", RootCauseDraft: "cause", SolutionDraft: "fix", EvidenceRefs: []string{"file:x"}, DecisionQuestions: []string{"why?"}, MatchedRepos: []store.BugMatchedRepo{{Name: "web", Branch: "dev"}}}
+		req := RecordTriageResultRequest{BugID: c.ID, BoundaryVerdict: tc.verdict, ColumnStatus: tc.explicit, TriageSummary: "summary", BoundaryReason: "reason", HandoffDraft: "draft", RootCauseDraft: draftPtr("cause"), SolutionDraft: draftPtr("fix"), EvidenceRefs: []string{"file:x"}, DecisionQuestions: []string{"why?"}, MatchedRepos: []store.BugMatchedRepo{{Name: "web", Branch: "dev"}}}
 		got, err := e.RecordTriageResult(ctx, req)
 		if err != nil || got.ColumnStatus != tc.want {
 			t.Fatalf("%s: %+v %v", tc.id, got, err)
@@ -374,3 +374,5 @@ func TestRecordTriageResult(t *testing.T) {
 		t.Fatalf("invalid write changed card %+v %v", got, err)
 	}
 }
+
+func draftPtr(s string) *string { return &s }

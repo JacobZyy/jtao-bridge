@@ -265,7 +265,7 @@ func TestSyncSkipsHistoricalBugsAndQueuesReopenedAndOpenCards(t *testing.T) {
 			card.BoundaryVerdict = store.BoundaryOutOfScopeBackend
 			card.RootCauseFinal = "Previous cause"
 			card.SolutionFinal = "Previous fix"
-			card.ExternalSyncStatus = store.SyncFailed
+			card.ExternalSyncStatus = store.SyncSynced
 			card.ExternalSyncError = "Old error"
 		}
 		if err := engine.db.CreateBugCard(t.Context(), card); err != nil {
@@ -629,5 +629,33 @@ func TestSyncMissingWorkItem(t *testing.T) {
 				t.Fatalf("second sync = %+v, %v, reads = %d", summary, err, reads)
 			}
 		})
+	}
+}
+
+func TestSyncReopenedPreservesFailedResolution(t *testing.T) {
+	engine, cfg := engineFixture(t, nil, nil)
+	project := cfg.Projects[0]
+	card := store.BugCard{
+		ID: "retry", SourceType: store.SourceMeegle, MeegleProjectKey: project.MeegleProjectKey,
+		MeegleWorkItemID: "42", ColumnStatus: store.ColumnResolved,
+		ExternalSyncStatus: store.SyncFailed, ExternalSyncError: "transition failed",
+		RootCauseFinal: "race", SolutionFinal: "serialize updates",
+	}
+	if err := engine.db.CreateBugCard(t.Context(), card); err != nil {
+		t.Fatal(err)
+	}
+	source := &syncSource{items: map[string][]meegle.Bug{project.MeegleProjectKey: {
+		{ID: "42", Title: "Reopened", StatusKey: "REOPENED", CurrentStatusOperators: testOperators()},
+	}}}
+	for poll := range 2 {
+		summary, err := engine.SyncMeegle(t.Context(), SyncRequest{ProjectID: project.ID}, source)
+		if err != nil || len(summary.Errors) != 0 || summary.Updated+summary.Unchanged != 1 {
+			t.Fatalf("poll %d: %+v, %v", poll, summary, err)
+		}
+		got, err := engine.db.GetBugCard(t.Context(), card.ID)
+		if err != nil || got.ColumnStatus != store.ColumnResolved || got.ExternalSyncStatus != store.SyncFailed ||
+			got.ExternalSyncError != card.ExternalSyncError || got.RootCauseFinal != card.RootCauseFinal || got.SolutionFinal != card.SolutionFinal {
+			t.Fatalf("poll %d: %+v, %v", poll, got, err)
+		}
 	}
 }

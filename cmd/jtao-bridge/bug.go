@@ -163,12 +163,18 @@ func resolve(cmd *cobra.Command, bridge *server.Bridge, req bug.ResolveRequest, 
 
 func newRecordTriageCommand() *cobra.Command {
 	var req bug.RecordTriageResultRequest
-	var verdict, column, path string
+	var verdict, column, path, rootCauseDraft, solutionDraft string
 	var repos []string
 	cmd := &cobra.Command{Use: "record-triage BUG_ID", Short: "Save local investigation findings", Args: cobra.ExactArgs(1),
 		RunE: withBridge(func(cmd *cobra.Command, args []string, b *server.Bridge) error {
 			req.BoundaryVerdict = store.BoundaryVerdict(verdict)
 			req.ColumnStatus = store.ColumnStatus(column)
+			if cmd.Flags().Changed("root-cause-draft") {
+				req.RootCauseDraft = &rootCauseDraft
+			}
+			if cmd.Flags().Changed("solution-draft") {
+				req.SolutionDraft = &solutionDraft
+			}
 			for _, name := range repos {
 				req.MatchedRepos = append(req.MatchedRepos, store.BugMatchedRepo{Name: name})
 			}
@@ -204,8 +210,8 @@ func newRecordTriageCommand() *cobra.Command {
 	f.StringArrayVar(&req.DecisionQuestions, "question", nil, "Decision question (repeatable)")
 	f.StringArrayVar(&req.EvidenceRefs, "evidence", nil, "Evidence reference (repeatable)")
 	f.StringArrayVar(&repos, "repo", nil, "Repository name (repeatable)")
-	f.StringVar(&req.RootCauseDraft, "root-cause-draft", "", "Root cause draft")
-	f.StringVar(&req.SolutionDraft, "solution-draft", "", "Solution draft")
+	f.StringVar(&rootCauseDraft, "root-cause-draft", "", "Root cause draft")
+	f.StringVar(&solutionDraft, "solution-draft", "", "Solution draft")
 	f.StringVar(&req.HandoffDraft, "handoff", "", "Handoff draft")
 	f.StringVar(&column, "column", "", "Explicit board column")
 	f.StringVar(&path, "json", "", "JSON file or - for stdin, supplied fields override flags")

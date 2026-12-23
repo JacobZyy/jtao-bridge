@@ -253,10 +253,7 @@ func (r *Resolver) resolutionFields(ctx context.Context, item meegle.WorkItemRef
 	if err != nil {
 		return nil, fmt.Errorf("discover Meegle requirements: %w", err)
 	}
-	pair, err := meegle.IdentifyResolveTextFields(unfinished)
-	if errors.Is(err, meegle.ErrMissingResolveTextFields) {
-		pair, err = r.meegle.ProjectResolveTextFields(ctx, item.ProjectKey)
-	}
+	pair, err := r.meegle.ProjectResolveTextFields(ctx, item.ProjectKey)
 	if err != nil {
 		return nil, fmt.Errorf("%w: discover resolution fields: %w", ErrInvalidResolution, err)
 	}

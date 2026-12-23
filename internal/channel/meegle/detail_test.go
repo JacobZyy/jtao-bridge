@@ -250,3 +250,41 @@ func TestIdentifyResolveTextFields(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveFieldAcceptsOnlySelectableLeaves(t *testing.T) {
+	for _, kind := range []string{"select", "radio", "tree-select"} {
+		field := ResolveFieldSpec{FieldType: kind}
+		if field.Accepts("unknown") {
+			t.Errorf("%s accepted a value without options", kind)
+		}
+		field.Options = []FieldOption{{ID: "parent", Children: []FieldOption{{ID: "leaf"}}}}
+		if field.Accepts("parent") || field.Accepts("unknown") || !field.Accepts("leaf") {
+			t.Errorf("%s must accept only a known leaf", kind)
+		}
+	}
+	if !(ResolveFieldSpec{FieldType: "multi-text"}).Accepts("details") {
+		t.Error("rejected free text")
+	}
+}
+
+func TestResolveTextLabelPriorityAndFallback(t *testing.T) {
+	fields := []ResolveFieldSpec{
+		{FieldKey: "delay", FieldName: "延期原因", FieldType: "multi-text"},
+		{FieldKey: "plan", FieldName: "测试方案", FieldType: "multi-text"},
+		{FieldKey: "fix", FieldName: "处理方案", FieldType: "multi-text"},
+		{FieldKey: "cause", FieldName: "缺陷原因", FieldType: "multi-text"},
+	}
+	for _, tc := range []struct {
+		count           int
+		cause, solution string
+	}{
+		{4, "cause", "fix"},
+		{3, "delay", "fix"},
+		{2, "delay", "plan"},
+	} {
+		pair, err := IdentifyResolveTextFields(fields[:tc.count])
+		if err != nil || pair.RootCause.FieldKey != tc.cause || pair.Solution.FieldKey != tc.solution {
+			t.Fatalf("%d fields: %+v, %v", tc.count, pair, err)
+		}
+	}
+}

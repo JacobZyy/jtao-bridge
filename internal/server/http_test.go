@@ -711,4 +711,8 @@ func TestThreadTriageHTTP(t *testing.T) {
 	if got.ColumnStatus != "needs_human" || got.TriageSummary != "layout" || got.RootCauseDraft != "cause" || got.SolutionDraft != "fix" {
 		t.Fatalf("%+v", got)
 	}
+	got = update("triage-result", `{"bugId":"one","boundaryVerdict":"needs_human","rootCauseDraft":""}`)
+	if got.RootCauseDraft != "" || got.SolutionDraft != "fix" {
+		t.Fatalf("clear cause: %+v", got)
+	}
 }

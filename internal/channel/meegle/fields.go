@@ -177,33 +177,49 @@ type ResolveTextFields struct {
 
 var (
 	ErrMissingResolveTextFields = errors.New("rootCause and solution multi-text fields required")
-	causeLabel                  = regexp.MustCompile(`(?i)原因|(^|[^a-z])root[ _-]*cause([^a-z]|$)`)
-	solutionLabel               = regexp.MustCompile(`(?i)方案|(^|[^a-z])solution([^a-z]|$)`)
+	causeLabels                 = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)缺陷产生原因|缺陷原因|bug原因|(^|[^a-z])root[ _-]*cause([^a-z]|$)`),
+		regexp.MustCompile(`原因`),
+	}
+	solutionLabels = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)解决方案|处理方案|(^|[^a-z])solution([^a-z]|$)`),
+		regexp.MustCompile(`方案`),
+	}
 )
+
+func resolveTextField(fields []ResolveFieldSpec, labels []*regexp.Regexp) (ResolveFieldSpec, error) {
+	for _, label := range labels {
+		var match ResolveFieldSpec
+		for _, field := range fields {
+			if field.FieldType != "multi-text" || field.FieldKey == "" {
+				continue
+			}
+			name := field.FieldName + " " + field.FieldKey
+			if !label.MatchString(name) {
+				continue
+			}
+			if match.FieldKey != "" {
+				return ResolveFieldSpec{}, fmt.Errorf("ambiguous resolution text field %q", field.FieldKey)
+			}
+			match = field
+		}
+		if match.FieldKey != "" {
+			return match, nil
+		}
+	}
+	return ResolveFieldSpec{}, ErrMissingResolveTextFields
+}
 
 func IdentifyResolveTextFields(fields []ResolveFieldSpec) (ResolveTextFields, error) {
 	var pair ResolveTextFields
-	for _, field := range fields {
-		if field.FieldType != "multi-text" || field.FieldKey == "" {
-			continue
-		}
-		name := field.FieldName + " " + field.FieldKey
-		cause := causeLabel.MatchString(name)
-		solution := solutionLabel.MatchString(name)
-		if !cause && !solution {
-			continue
-		}
-		dest := &pair.RootCause
-		if solution {
-			dest = &pair.Solution
-		}
-		if cause && solution || dest.FieldKey != "" {
-			return pair, fmt.Errorf("ambiguous resolution text field %q", field.FieldKey)
-		}
-		*dest = field
+	var err error
+	pair.RootCause, err = resolveTextField(fields, causeLabels)
+	if err != nil {
+		return pair, err
 	}
-	if pair.RootCause.FieldKey == "" || pair.Solution.FieldKey == "" {
-		return pair, ErrMissingResolveTextFields
+	pair.Solution, err = resolveTextField(fields, solutionLabels)
+	if err != nil {
+		return pair, err
 	}
 	if pair.RootCause.FieldKey == pair.Solution.FieldKey {
 		return pair, fmt.Errorf("distinct rootCause and solution multi-text fields required")
@@ -214,7 +230,7 @@ func IdentifyResolveTextFields(fields []ResolveFieldSpec) (ResolveTextFields, er
 // ProjectResolveTextFields reads the complete project schema, including fields
 // already filled on this issue. Only this pair is shared between cards.
 func (c *Client) ProjectResolveTextFields(ctx context.Context, project string) (ResolveTextFields, error) {
-	meta, err := c.fetchIssueMetadata(ctx, project, nil)
+	meta, err := c.issueMetadata(ctx, project, nil)
 	if err != nil {
 		return ResolveTextFields{}, err
 	}
@@ -242,12 +258,20 @@ func (p ResolveTextFields) WithUnfinished(fields []ResolveFieldSpec) []ResolveFi
 
 func (f ResolveFieldSpec) Accepts(value string) bool {
 	if len(f.Options) == 0 {
+		switch f.FieldType {
+		case "select", "radio", "tree-select":
+			return false
+		}
 		return true
 	}
 	var contains func([]FieldOption) bool
 	contains = func(options []FieldOption) bool {
 		for _, option := range options {
-			if option.ID == value || contains(option.Children) {
+			if len(option.Children) > 0 {
+				if contains(option.Children) {
+					return true
+				}
+			} else if option.ID == value {
 				return true
 			}
 		}

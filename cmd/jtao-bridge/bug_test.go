@@ -185,10 +185,10 @@ func TestBugRecordTriage(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"boundaryVerdict":"in_scope_frontend","matchedRepos":[{"name":"ui","branch":"dev"}]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if got = run("", "--json", path); got.ColumnStatus != "needs_human" || len(got.MatchedRepos) != 1 || got.MatchedRepos[0].Branch != "dev" {
+	if got = run("", "--json", path); got.SolutionDraft != "fix" || got.ColumnStatus != "needs_human" || len(got.MatchedRepos) != 1 || got.MatchedRepos[0].Branch != "dev" {
 		t.Fatalf("%+v", got)
 	}
-	if got = run(`{"bugId":"one","boundaryVerdict":"out_of_scope_backend"}`, "--json", "-"); got.ColumnStatus != "out_of_scope" {
+	if got = run(`{"bugId":"one","boundaryVerdict":"out_of_scope_backend"}`, "--solution-draft=", "--json", "-"); got.RootCauseDraft != "cause" || got.SolutionDraft != "" || got.ColumnStatus != "out_of_scope" {
 		t.Fatalf("%+v", got)
 	}
 }

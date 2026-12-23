@@ -17,8 +17,8 @@ type RecordTriageResultRequest struct {
 	DecisionQuestions []string               `json:"decisionQuestions,omitempty"`
 	MatchedRepos      []store.BugMatchedRepo `json:"matchedRepos,omitempty"`
 	HandoffDraft      string                 `json:"handoffDraft,omitempty"`
-	RootCauseDraft    string                 `json:"rootCauseDraft,omitempty"`
-	SolutionDraft     string                 `json:"solutionDraft,omitempty"`
+	RootCauseDraft    *string                `json:"rootCauseDraft,omitempty"`
+	SolutionDraft     *string                `json:"solutionDraft,omitempty"`
 	ColumnStatus      store.ColumnStatus     `json:"columnStatus,omitempty"`
 }
 
@@ -57,6 +57,13 @@ func (e *Engine) RecordTriageResult(ctx context.Context, req RecordTriageResultR
 	return e.db.RecordBugTriage(ctx, store.BugCard{
 		ID: id, BoundaryVerdict: req.BoundaryVerdict, ColumnStatus: column, TriageSummary: req.TriageSummary, BoundaryReason: req.BoundaryReason,
 		EvidenceRefs: req.EvidenceRefs, DecisionQuestions: req.DecisionQuestions, MatchedRepos: req.MatchedRepos, HandoffDraft: req.HandoffDraft,
-		RootCauseDraft: strings.TrimSpace(req.RootCauseDraft), SolutionDraft: strings.TrimSpace(req.SolutionDraft),
-	}, req.ColumnStatus != "")
+	}, req.ColumnStatus != "", trimmedDraft(req.RootCauseDraft), trimmedDraft(req.SolutionDraft))
+}
+
+func trimmedDraft(value *string) *string {
+	if value == nil {
+		return nil
+	}
+	draft := strings.TrimSpace(*value)
+	return &draft
 }

@@ -514,3 +514,48 @@ func TestOverlappingDetailRefreshPreservesOmittedFields(t *testing.T) {
 		t.Fatalf("partial refresh: %+v, %v", got, err)
 	}
 }
+
+func TestResolveUsesProjectCauseWhenOnlyDelayReasonIsUnfinished(t *testing.T) {
+	b := bridgeFixture(t)
+	addCard(t, b, store.BugCard{
+		ID: "bug", MeegleProjectKey: "frontend", MeegleWorkItemID: "42",
+		ColumnStatus: store.ColumnPendingVerify, WorkspaceRoot: b.currentConfig().Projects[0].WorkspaceRoot,
+	})
+	var schemaReads, updates int
+	b.meegle = meegle.New("", testRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		switch strings.Join(args[:2], " ") {
+		case "workflow list-state-required":
+			return []byte(`{"data":{"form_items":[{"key":"delay"},{"key":"fix"}]}}`), nil, nil
+		case "workitem meta-fields":
+			if !strings.Contains(strings.Join(args, " "), "field_keys") {
+				schemaReads++
+			}
+			return []byte(`{"data":{"list":[
+				{"field_key":"delay","field_name":"延期原因","field_type":"multi-text"},
+				{"field_key":"cause","field_name":"缺陷产生原因","field_type":"multi-text"},
+				{"field_key":"fix","field_name":"解决方案","field_type":"multi-text"}
+			]}}`), nil, nil
+		case "workitem update":
+			updates++
+			assertWireJSON(t, []byte(args[len(args)-1]), `{
+				"project_key":"frontend","work_item_id":"42","fields":[
+					{"field_key":"cause","field_value":"race"},
+					{"field_key":"fix","field_value":"lock"},
+					{"field_key":"delay","field_value":"waiting for QA"}
+				]
+			}`)
+		}
+		return []byte(`{"data":{}}`), nil, nil
+	}))
+	got := responseAs[BugResolveFieldsResponse](t, request(t, b, "GET", "/api/bugs/resolve-fields?bugId=bug", "", 200))
+	if len(got.Fields) != 3 || got.Fields[0].FieldKey != "cause" || got.Fields[1].FieldKey != "fix" ||
+		got.Fields[2].FieldKey != "delay" || !got.Fields[2].Required {
+		t.Fatalf("unexpected resolution fields: %+v", got)
+	}
+	const base = `{"bugId":"bug","rootCause":"race","solution":"lock","transitionId":"finish","replyInChat":false`
+	post(t, b, "/api/bugs/resolve", base+"}", 400)
+	post(t, b, "/api/bugs/resolve", base+`,"fields":[{"fieldKey":"delay","fieldValue":"waiting for QA"}]}`, 200)
+	if schemaReads != 1 || updates != 1 {
+		t.Fatalf("project schema reads = %d, updates = %d", schemaReads, updates)
+	}
+}

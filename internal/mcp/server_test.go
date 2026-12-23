@@ -200,4 +200,14 @@ func TestBugRecordTriage(t *testing.T) {
 	if got.ColumnStatus != store.ColumnOutOfScope || got.RootCauseDraft != "cause" || got.SolutionDraft != "fix" || got.TriageSummary != "API" || len(got.MatchedRepos) != 1 || got.MatchedRepos[0].Name != "service" {
 		t.Fatalf("%+v", got)
 	}
+	args := map[string]any{"bugId": card.ID, "boundaryVerdict": "needs_human"}
+	got = callBugTool[store.BugCardWithLinks](t, session, "bug_record_triage", args)
+	if got.RootCauseDraft != "cause" || got.SolutionDraft != "fix" {
+		t.Fatalf("omitted drafts changed: %+v", got)
+	}
+	args["solutionDraft"] = ""
+	got = callBugTool[store.BugCardWithLinks](t, session, "bug_record_triage", args)
+	if got.RootCauseDraft != "cause" || got.SolutionDraft != "" {
+		t.Fatalf("clear solution: %+v", got)
+	}
 }

@@ -456,11 +456,11 @@ func scanBugCard(row scanner) (BugCard, error) {
 
 // RecordBugTriage guards the workflow against concurrent syncs in other processes.
 // An explicit column can reopen a resolved personal card, but cannot claim an assist card.
-func (s *Store) RecordBugTriage(ctx context.Context, card BugCard, explicit bool) (BugCard, error) {
+func (s *Store) RecordBugTriage(ctx context.Context, card BugCard, explicit bool, rootCauseDraft, solutionDraft *string) (BugCard, error) {
 	card.normalizeArrays()
 	return scanBugCard(s.db.QueryRowContext(ctx, `UPDATE bug_cards SET
  boundary_verdict=?, triage_summary=?, boundary_reason=?, evidence_refs=?, decision_questions=?, matched_repos=?, handoff_draft=?,
- root_cause_draft=COALESCE(NULLIF(?,''),root_cause_draft), solution_draft=COALESCE(NULLIF(?,''),solution_draft),
+ root_cause_draft=COALESCE(?,root_cause_draft), solution_draft=COALESCE(?,solution_draft),
  root_cause_final=CASE WHEN NOT assist_only AND column_status='resolved' AND :explicit THEN '' ELSE root_cause_final END,
  solution_final=CASE WHEN NOT assist_only AND column_status='resolved' AND :explicit THEN '' ELSE solution_final END,
  resolution_reason_final=CASE WHEN NOT assist_only AND column_status='resolved' AND :explicit THEN '' ELSE resolution_reason_final END,
@@ -469,5 +469,5 @@ func (s *Store) RecordBugTriage(ctx context.Context, card BugCard, explicit bool
  column_status=CASE WHEN assist_only OR (column_status='resolved' AND NOT :explicit) THEN column_status ELSE ? END,
  updated_at=? WHERE id=? AND external_sync_status<>'syncing' RETURNING `+cardColumns,
 		card.BoundaryVerdict, card.TriageSummary, card.BoundaryReason, jsonStrings(card.EvidenceRefs), jsonStrings(card.DecisionQuestions),
-		jsonArray[BugMatchedRepo](card.MatchedRepos), card.HandoffDraft, card.RootCauseDraft, card.SolutionDraft, sql.Named("explicit", explicit), card.ColumnStatus, time.Now().UTC(), card.ID))
+		jsonArray[BugMatchedRepo](card.MatchedRepos), card.HandoffDraft, rootCauseDraft, solutionDraft, sql.Named("explicit", explicit), card.ColumnStatus, time.Now().UTC(), card.ID))
 }

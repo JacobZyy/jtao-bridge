@@ -73,6 +73,32 @@ func resolveMetadata(op string, category bool) []byte {
 	return nil
 }
 
+func TestResolveFieldsRefreshReloadsProjectMetadata(t *testing.T) {
+	b := bridgeFixture(t)
+	addCard(t, b, store.BugCard{ID: "bug", MeegleProjectKey: "frontend", MeegleWorkItemID: "42"})
+	causeKey := "cause_key"
+	b.meegle = meegle.New("", testRunner(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		data := resolveMetadata(args[1], false)
+		return bytes.ReplaceAll(data, []byte("cause_key"), []byte(causeKey)), nil, nil
+	}))
+	checkCause := func(want string) {
+		t.Helper()
+		pair, err := b.meegle.ProjectResolveTextFields(t.Context(), "frontend")
+		if err != nil || pair.RootCause.FieldKey != want {
+			t.Fatalf("root cause = %q, want %q, err = %v", pair.RootCause.FieldKey, want, err)
+		}
+	}
+	checkCause("cause_key")
+	causeKey = "new_cause"
+	checkCause("cause_key")
+	got := responseAs[BugResolveFieldsResponse](t, request(t, b, "GET", "/api/bugs/resolve-fields?bugId=bug&refresh=1", "", http.StatusOK))
+	if len(got.Fields) != 2 || got.Fields[0].FieldKey != "new_cause" {
+		t.Fatalf("refreshed fields = %+v", got.Fields)
+	}
+	causeKey = "later_cause"
+	checkCause("new_cause")
+}
+
 func TestResolveFieldsProjectCacheAndLiveRequirements(t *testing.T) {
 	b := bridgeFixture(t)
 	addCard(t, b, store.BugCard{ID: "bug", MeegleProjectKey: "frontend", MeegleWorkItemID: "42", ColumnStatus: store.ColumnResolved, ExternalSyncStatus: store.SyncFailed})

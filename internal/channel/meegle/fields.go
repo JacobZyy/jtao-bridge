@@ -116,7 +116,14 @@ type metadataEntry struct {
 }
 type issueMetadataCache struct {
 	mu       sync.Mutex
-	projects map[string]metadataEntry
+	projects map[string]*metadataEntry
+}
+
+// InvalidateIssueMetadata forces the next full schema lookup to reload this project.
+func (c *Client) InvalidateIssueMetadata(projectKey string) {
+	c.metadata.mu.Lock()
+	defer c.metadata.mu.Unlock()
+	delete(c.metadata.projects, projectKey)
 }
 
 func (c *Client) issueMetadata(ctx context.Context, projectKey string, keys []string) (map[string]fieldMetadata, error) {
@@ -125,21 +132,29 @@ func (c *Client) issueMetadata(ctx context.Context, projectKey string, keys []st
 	}
 	cache := &c.metadata
 	cache.mu.Lock()
+	if cache.projects == nil {
+		cache.projects = make(map[string]*metadataEntry)
+	}
 	entry := cache.projects[projectKey]
-	cache.mu.Unlock()
-	if time.Now().Before(entry.expires) {
+	if entry != nil && time.Now().Before(entry.expires) {
+		cache.mu.Unlock()
 		return entry.fields, nil
 	}
+	if entry == nil {
+		entry = &metadataEntry{}
+		cache.projects[projectKey] = entry
+	}
+	cache.mu.Unlock()
 	fields, err := c.fetchIssueMetadata(ctx, projectKey, nil)
 	if err != nil {
 		return nil, err
 	}
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	if cache.projects == nil {
-		cache.projects = make(map[string]metadataEntry)
+	// A request started before invalidation must not restore stale fields.
+	if cache.projects[projectKey] == entry {
+		cache.projects[projectKey] = &metadataEntry{fields, time.Now().Add(15 * time.Minute)}
 	}
-	cache.projects[projectKey] = metadataEntry{fields, time.Now().Add(15 * time.Minute)}
 	return fields, nil
 }
 

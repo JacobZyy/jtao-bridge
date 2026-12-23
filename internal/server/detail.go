@@ -225,7 +225,9 @@ func (b *Bridge) resolveFields(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	refresh := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
 	var pair meegle.ResolveTextFields
-	if !refresh {
+	if refresh {
+		b.meegle.InvalidateIssueMetadata(card.MeegleProjectKey)
+	} else {
 		data, err := b.db.GetResolveFieldsCache(ctx, card.MeegleProjectKey, result.TargetStateKey)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			writeResult(w, nil, err)

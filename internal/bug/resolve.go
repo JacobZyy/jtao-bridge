@@ -22,6 +22,7 @@ const (
 )
 
 type MeegleResolution interface {
+	InvalidateIssueMetadata(string)
 	ListUnfinishedResolveFields(context.Context, string, string, string) ([]meegle.ResolveFieldSpec, error)
 	ProjectResolveTextFields(context.Context, string) (meegle.ResolveTextFields, error)
 	FindStateTransitionID(context.Context, meegle.WorkItemRef, []string, []string) (string, string, bool, error)
@@ -237,6 +238,7 @@ func (r *Resolver) writeMeegleResolution(ctx context.Context, approval *gateway.
 	case plan.transitionID != "":
 		err = r.meegle.TransitionState(ctx, approval, plan.item, plan.transitionID)
 		if err != nil && strings.Contains(err.Error(), "ErrFieldRequired") {
+			r.meegle.InvalidateIssueMetadata(plan.item.ProjectKey)
 			_ = r.engine.db.DeleteResolveFieldsCache(ctx, plan.item.ProjectKey, ResolvedStateKey)
 		}
 	default:

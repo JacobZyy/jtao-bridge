@@ -430,7 +430,11 @@ func TestResolveInvalidatesCacheOnlyForRequiredStateFields(t *testing.T) {
 			if err := engine.db.UpsertResolveFieldsCache(ctx, card.MeegleProjectKey, ResolvedStateKey, []byte("[]")); err != nil {
 				t.Fatal(err)
 			}
+			metadataCalls := 0
 			client := meegle.New("", commandFunc(func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+				if args[1] == "meta-fields" {
+					metadataCalls++
+				}
 				if data := resolutionMetadata(args[1], false); data != nil {
 					return data, nil, nil
 				}
@@ -447,6 +451,13 @@ func TestResolveInvalidatesCacheOnlyForRequiredStateFields(t *testing.T) {
 			})
 			if !errors.Is(err, ErrResolutionSyncFailed) || got.ExternalSyncStatus != store.SyncFailed || !strings.Contains(got.ExternalSyncError, tc.failure) {
 				t.Fatalf("failed transition = %+v, err = %v", got, err)
+			}
+			before := metadataCalls
+			if _, err := client.ProjectResolveTextFields(ctx, card.MeegleProjectKey); err != nil {
+				t.Fatal(err)
+			}
+			if before == 0 || (metadataCalls > before) != tc.invalidate {
+				t.Fatalf("metadata calls before = %d, after = %d, want invalidation = %t", before, metadataCalls, tc.invalidate)
 			}
 			data, err := engine.db.GetResolveFieldsCache(ctx, card.MeegleProjectKey, ResolvedStateKey)
 			if tc.invalidate {

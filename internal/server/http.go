@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"reflect"
 	"strings"
 	"time"
 
@@ -199,7 +200,22 @@ func (b *Bridge) updateConfig(w http.ResponseWriter, r *http.Request) {
 		cfg.GroupChatMuted = patch.GroupChatMuted
 	}
 	if patch.Projects != nil {
+		previous := make(map[string]config.BugProjectConfig, len(cfg.Projects))
+		for _, project := range cfg.Projects {
+			previous[project.ID] = project
+		}
 		cfg.Projects = *patch.Projects
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		for i := range cfg.Projects {
+			project := &cfg.Projects[i]
+			old, exists := previous[project.ID]
+			// Ignore derived workspace paths and client-supplied timestamps.
+			old.StoryWorkspaceRoot = project.StoryWorkspaceRoot
+			project.UpdatedAt = old.UpdatedAt
+			if !exists || !reflect.DeepEqual(wireProject(old), wireProject(*project)) {
+				project.UpdatedAt = now
+			}
+		}
 	}
 	if patch.RepoResolverCommand != nil {
 		cfg.RepoResolverCommand = *patch.RepoResolverCommand

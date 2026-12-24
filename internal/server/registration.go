@@ -79,6 +79,7 @@ func (b *Bridge) RegisterBot(ctx context.Context, opts BotRegistrationOptions, o
 		b.configMu.Unlock()
 		return BotRegistrationSummary{}, fmt.Errorf("save bot registration: %w", err)
 	}
+	b.configFile = statConfig()
 	stopped := b.applyConfig(cfg, true)
 	b.configMu.Unlock()
 	if stopped != nil {

@@ -6,10 +6,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/JacobZyy/jtao-bridge/internal/config"
 	"github.com/JacobZyy/jtao-bridge/internal/store"
 )
 
@@ -84,6 +86,41 @@ func TestEventsSendInitialSnapshotKeepaliveAndChanges(t *testing.T) {
 	}
 	if next := readSnapshot(t, reader); next.Counts.Total != 2 || next.Counts.Triaging != 1 {
 		t.Fatalf("snapshot after external write = %+v", next)
+	}
+}
+
+func TestEventsReloadExternalConfig(t *testing.T) {
+	b := bridgeFixture(t)
+	cfg := b.currentConfig()
+	cfg.Projects = slices.Clone(cfg.Projects)
+	cfg.Projects[0].Name = "In memory"
+	b.config.Store(&cfg)
+	b.reloadExternalConfig()
+	if b.currentConfig().Projects[0].Name != "In memory" {
+		t.Fatal("unchanged file overwrote in-memory config")
+	}
+	listener := httptest.NewServer(b.Handler())
+	defer listener.Close()
+	client := http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get(listener.URL + "/api/bugs/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	reader := bufio.NewReader(resp.Body)
+	if readSnapshot(t, reader).Projects[0].Archived {
+		t.Fatal("unexpected initial archive")
+	}
+	external, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	external.Projects[0].Archived = true
+	if err := config.Save(external); err != nil {
+		t.Fatal(err)
+	}
+	if got := readSnapshot(t, reader).Projects[0]; !got.Archived || got.Name != "Frontend" {
+		t.Fatalf("external config snapshot = %+v", got)
 	}
 }
 

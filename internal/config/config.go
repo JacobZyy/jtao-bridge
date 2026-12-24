@@ -66,6 +66,7 @@ type BugProjectConfig struct {
 	MeegleRoleHints     []string     `json:"meegleRoleHints,omitempty"`
 	Enabled             bool         `json:"enabled"`
 	Archived            bool         `json:"archived,omitempty"`
+	UpdatedAt           string       `json:"updatedAt,omitempty"`
 }
 
 // ProjectMapping is the project configuration shared by a story and its repositories.
@@ -253,7 +254,7 @@ func (cfg Config) EffectiveAllowedChatIDs() []string {
 	}
 	add(cfg.AllowedChatIDs)
 	for _, project := range cfg.Projects {
-		if project.Enabled {
+		if project.Enabled && !project.Archived {
 			add(project.FeishuChatIDs)
 		}
 	}

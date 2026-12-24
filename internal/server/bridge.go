@@ -36,6 +36,7 @@ type Bridge struct {
 	channel           func(config.ChannelMode) (gateway.ChannelAdapter, error)
 	config            atomic.Pointer[config.Config]
 	configMu          sync.Mutex
+	configFile        configFileState
 	serving           bool
 	botCancel         context.CancelFunc
 	botDone           chan struct{}
@@ -59,6 +60,7 @@ type Bridge struct {
 }
 
 func Open(ctx context.Context) (*Bridge, error) {
+	state := statConfig()
 	cfg, err := config.Load()
 	if errors.Is(err, os.ErrNotExist) {
 		cfg = config.Default()
@@ -74,6 +76,9 @@ func Open(ctx context.Context) (*Bridge, error) {
 		return nil, err
 	}
 	b := newBridge(ctx, db, cfg)
+	b.configMu.Lock()
+	b.configFile = state
+	b.configMu.Unlock()
 	b.engine.CacheDir = filepath.Join(filepath.Dir(dbPath), "cache")
 	return b, nil
 }
@@ -136,7 +141,41 @@ func (b *Bridge) saveConfig(cfg config.Config) (<-chan struct{}, error) {
 	if err := config.Save(cfg); err != nil {
 		return nil, err
 	}
+	b.configFile = statConfig()
 	return b.applyConfig(cfg, false), nil
+}
+
+type configFileState struct {
+	modTime time.Time
+	size    int64
+}
+
+func statConfig() configFileState {
+	path, err := config.ConfigPath()
+	if err != nil {
+		return configFileState{}
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return configFileState{}
+	}
+	return configFileState{info.ModTime(), info.Size()}
+}
+
+func (b *Bridge) reloadExternalConfig() {
+	b.configMu.Lock()
+	defer b.configMu.Unlock()
+	state := statConfig()
+	if state == (configFileState{}) || state == b.configFile {
+		return
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		slog.Warn("reload external config", "error", err)
+		return
+	}
+	b.configFile = state
+	b.applyConfig(cfg, false)
 }
 
 // applyConfig runs under configMu after persistence succeeds.

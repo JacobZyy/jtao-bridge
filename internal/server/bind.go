@@ -47,9 +47,10 @@ type UnbindRequest struct {
 }
 
 type UnbindResult struct {
-	RemovedChatIDs []string `json:"removedChatIds"`
-	ProjectID      string   `json:"projectId,omitempty"`
-	Message        string   `json:"message"`
+	ArchivedProjectIDs []string `json:"archivedProjectIds,omitempty"`
+	RemovedChatIDs     []string `json:"removedChatIds"`
+	ProjectID          string   `json:"projectId,omitempty"`
+	Message            string   `json:"message"`
 }
 
 func (b *Bridge) BindProject(ctx context.Context, req BindRequest) (BindResult, error) {
@@ -334,6 +335,10 @@ func (b *Bridge) saveBinding(ctx context.Context, story meegle.StoryInfo, opts b
 	project.MeegleBugType = cmp.Or(project.MeegleBugType, "issue")
 	project.RepoRole = cmp.Or(project.RepoRole, config.RepoRoleFrontend)
 	project.Enabled = true
+	if !opts.automatic {
+		project.Archived = false
+	}
+	project.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	if opts.chatID != "" && !slices.Contains(project.FeishuChatIDs, opts.chatID) {
 		project.FeishuChatIDs = append(slices.Clone(project.FeishuChatIDs), opts.chatID)
 	}
@@ -403,9 +408,16 @@ func (b *Bridge) ArchiveProject(ctx context.Context, projectID string, archived 
 	if index < 0 {
 		return config.BugProjectConfig{}, fmt.Errorf("%w: project %q", errBindingNotFound, projectID)
 	}
-	if cfg.Projects[index].Archived != archived {
+	project := cfg.Projects[index]
+	reenable := !archived && project.MeegleProjectKey != "" && !project.Enabled
+	if project.Archived != archived || reenable {
+		project.Archived = archived
+		if reenable {
+			project.Enabled = true
+		}
+		project.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 		cfg.Projects = slices.Clone(cfg.Projects)
-		cfg.Projects[index].Archived = archived
+		cfg.Projects[index] = project
 		if _, err := b.saveConfig(cfg); err != nil {
 			return config.BugProjectConfig{}, err
 		}
@@ -440,18 +452,28 @@ func (b *Bridge) UnbindProject(ctx context.Context, req UnbindRequest) (UnbindRe
 		}
 		if req.ChatID == "" {
 			result.RemovedChatIDs = append(result.RemovedChatIDs, project.FeishuChatIDs...)
-			changed = project.Enabled || len(project.FeishuChatIDs) != 0
 			project.Enabled, project.FeishuChatIDs = false, nil
-		} else if slices.Contains(project.FeishuChatIDs, req.ChatID) {
+		} else {
+			if !slices.Contains(project.FeishuChatIDs, req.ChatID) {
+				continue
+			}
 			project.FeishuChatIDs = removeChat(project.FeishuChatIDs, req.ChatID)
-			changed = true
 		}
+		if !project.Archived && (req.ChatID == "" || (project.MeegleStoryID != "" && len(project.FeishuChatIDs) == 0)) {
+			project.Archived = true
+			result.ArchivedProjectIDs = append(result.ArchivedProjectIDs, project.ID)
+		}
+		project.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		changed = true
 	}
 	if req.ChatID == "" {
-		result.Message = fmt.Sprintf("Project %s is disabled and its chats are unbound.", req.ProjectID)
+		result.Message = fmt.Sprintf("Project %s is archived and disabled and its chats are unbound.", req.ProjectID)
 	} else if changed {
 		result.RemovedChatIDs = append(result.RemovedChatIDs, req.ChatID)
 		result.Message = fmt.Sprintf("Unbound chat %s.", req.ChatID)
+		if len(result.ArchivedProjectIDs) > 0 {
+			result.Message += " Archived stories: " + strings.Join(result.ArchivedProjectIDs, ", ") + "."
+		}
 	} else {
 		result.Message = fmt.Sprintf("Chat %s is already unbound.", req.ChatID)
 	}

@@ -765,3 +765,94 @@ func TestMutedOwnerCommandsAreAuditedAndDirectRepliesStillWork(t *testing.T) {
 		t.Fatalf("direct command = %t, %v, replies = %v", handled, err, adapter.replies)
 	}
 }
+
+func TestManualBindRestoresArchivedStory(t *testing.T) {
+	b := bridgeFixture(t)
+	b.meegle = bindMeegle(t)
+	post(t, b, "/api/bugs/config", `{"projects":[{"id":"cart","name":"Cart","meegleProjectKey":"frontend","meegleStoryId":"42","repoRole":"frontend","deliveryMode":"local_only","enabled":true,"archived":true}]}`, http.StatusOK)
+	original := b.currentConfig().Projects[0]
+	auto, err := b.autoBindStory(t.Context(), original, meegle.Bug{LinkedStoryID: "42"})
+	if err != nil || auto.ID != "" || !b.currentConfig().Projects[0].Archived {
+		t.Fatalf("automatic bind = %+v, %v", auto, err)
+	}
+	result := responseAs[BindResult](t, post(t, b, "/api/bugs/projects/bind", `{"chatId":"oc_team","chatName":"Team","projectKey":"frontend","storyId":"42"}`, http.StatusOK))
+	p := result.Project
+	if p.ID != original.ID || !p.Enabled || p.Archived || p.UpdatedAt == original.UpdatedAt || result.SyncSummary == nil || result.SyncSummary.Created != 1 {
+		t.Fatalf("manual bind = %+v", result)
+	}
+	if stamp, err := time.Parse(time.RFC3339Nano, p.UpdatedAt); err != nil || stamp.Location() != time.UTC {
+		t.Fatalf("updatedAt = %q, %v", p.UpdatedAt, err)
+	}
+}
+
+func TestUnbindArchivesOnlyLastChatStories(t *testing.T) {
+	b := bridgeFixture(t)
+	post(t, b, "/api/bugs/config", `{"projects":[
+ {"id":"single","name":"Single","meegleProjectKey":"web","meegleStoryId":"1","feishuChatIds":["team"],"repoRole":"frontend","deliveryMode":"local_only","enabled":true},
+ {"id":"shared","name":"Shared","meegleProjectKey":"web","meegleStoryId":"2","feishuChatIds":["team","other"],"repoRole":"frontend","deliveryMode":"local_only","enabled":true},
+ {"id":"space","name":"Space","meegleProjectKey":"web","feishuChatIds":["team"],"repoRole":"frontend","deliveryMode":"local_only","enabled":true}]}`, http.StatusOK)
+	before := b.currentConfig().Projects
+	result, err := b.UnbindProject(t.Context(), UnbindRequest{ChatID: "team"})
+	if err != nil || !slices.Equal(result.ArchivedProjectIDs, []string{"single"}) || !strings.HasPrefix(result.Message, "Unbound chat team") || !strings.Contains(result.Message, "single") {
+		t.Fatalf("unbind = %+v, %v", result, err)
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, p := range cfg.Projects {
+		if p.Archived != (p.ID == "single") || !p.Enabled || p.UpdatedAt == before[i].UpdatedAt || slices.Contains(p.FeishuChatIDs, "team") {
+			t.Errorf("unbound project = %+v", p)
+		}
+	}
+	if !slices.Equal(cfg.EffectiveAllowedChatIDs(), []string{"other"}) {
+		t.Fatal(cfg.EffectiveAllowedChatIDs())
+	}
+}
+
+func TestProjectUnbindAndIdempotentRestore(t *testing.T) {
+	b := bridgeFixture(t)
+	result, err := b.UnbindProject(t.Context(), UnbindRequest{ProjectID: "web"})
+	p := b.currentConfig().Projects[0]
+	if err != nil || !slices.Equal(result.ArchivedProjectIDs, []string{"web"}) || !p.Archived || p.Enabled || p.UpdatedAt == "" {
+		t.Fatalf("unbind = %+v, %+v, %v", result, p, err)
+	}
+	restored, err := b.ArchiveProject(t.Context(), "web", false)
+	if err != nil || restored.Archived || !restored.Enabled || restored.UpdatedAt == p.UpdatedAt {
+		t.Fatalf("restore = %+v, %v", restored, err)
+	}
+	changed := b.changes()
+	repeated, err := b.ArchiveProject(t.Context(), "web", false)
+	if err != nil || repeated.UpdatedAt != restored.UpdatedAt || changed != b.changes() {
+		t.Fatalf("repeat restore = %+v, %v", repeated, err)
+	}
+}
+
+func TestConfigProjectTimestamps(t *testing.T) {
+	b := bridgeFixture(t)
+	submit := func(projects ...config.BugProjectConfig) []config.BugProjectConfig {
+		t.Helper()
+		body, err := json.Marshal(map[string]any{"projects": projects})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return responseAs[config.Config](t, post(t, b, "/api/bugs/config", string(body), http.StatusOK)).Projects
+	}
+	first := b.currentConfig().Projects[0]
+	first.ID = "one"
+	second := first
+	second.ID = "two"
+	initial := submit(first, second)
+	stamp := initial[0].UpdatedAt
+	if stamp == "" || initial[1].UpdatedAt == "" {
+		t.Fatal("missing timestamps")
+	}
+	first = initial[0]
+	first.UpdatedAt = ""
+	first.StoryWorkspaceRoot = "/derived"
+	second.Name = "Changed"
+	updated := submit(second, first)
+	if updated[1].UpdatedAt != stamp || updated[0].UpdatedAt == "" || updated[0].UpdatedAt == initial[1].UpdatedAt {
+		t.Fatalf("updated projects = %+v", updated)
+	}
+}

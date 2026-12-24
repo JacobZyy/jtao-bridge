@@ -59,8 +59,16 @@ func newServer(bridge *server.Bridge) *sdk.Server {
 		Name: "bug_project_bind", Description: "Bind a Meegle story by URL, project key and story ID, or Feishu chat ID. Sync bugs unless syncAfterBind is false.",
 	}, bridge.BindProject)
 	addTool(s, &sdk.Tool{
-		Name: "bug_project_unbind", Description: "Unbind a Feishu chat. Pass only projectId to disable the project and remove its chat bindings.",
+		Name: "bug_project_unbind", Description: "Unbind a Feishu chat and archive stories losing their last chat. Pass only projectId to archive and disable the project and remove its chat bindings.",
 	}, bridge.UnbindProject)
+	addTool(s, &sdk.Tool{
+		Name: "bug_project_archive", Description: "Set archived to true to archive a project or false to restore it.",
+	}, func(ctx context.Context, req struct {
+		ProjectID string `json:"projectId"`
+		Archived  bool   `json:"archived"`
+	}) (config.BugProjectConfig, error) {
+		return bridge.ArchiveProject(ctx, req.ProjectID, req.Archived)
+	})
 	addTool(s, &sdk.Tool{
 		Name: "bug_project_list", Description: "List configured bug projects, Feishu chats, stories, and repositories.",
 		Annotations: &sdk.ToolAnnotations{ReadOnlyHint: true},

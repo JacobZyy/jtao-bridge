@@ -44,7 +44,7 @@ func (b *Bridge) events(w http.ResponseWriter, r *http.Request, keepaliveInterva
 	}
 	keepalive := time.NewTicker(keepaliveInterval)
 	defer keepalive.Stop()
-	// SQLite is also used by separate CLI and MCP processes. Check for their
+	// Config and SQLite are also used by separate CLI and MCP processes. Check for their
 	// writes and asynchronous Solo updates even without an in-process signal.
 	poll := time.NewTicker(time.Second)
 	defer poll.Stop()
@@ -62,6 +62,7 @@ func (b *Bridge) events(w http.ResponseWriter, r *http.Request, keepaliveInterva
 		case <-changed:
 			changed = b.changes()
 		case <-poll.C:
+			b.reloadExternalConfig()
 		}
 		current, err := b.Overview(ctx)
 		if err != nil {

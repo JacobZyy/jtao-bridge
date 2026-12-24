@@ -218,6 +218,7 @@ func TestEffectiveAllowedChatIDs(t *testing.T) {
 		Projects: []BugProjectConfig{
 			{Enabled: true, FeishuChatIDs: []string{"oc_shared", "oc_first", "oc_first"}},
 			{Enabled: false, FeishuChatIDs: []string{"oc_disabled"}},
+			{Enabled: true, Archived: true, FeishuChatIDs: []string{"oc_archived"}},
 			{Enabled: true, FeishuChatIDs: []string{"oc_second", "oc_first"}},
 		},
 	}

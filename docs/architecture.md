@@ -286,6 +286,12 @@ Reads or updates `~/.jtao-bridge/config.json`, including `ownerOpenId`, `allowed
 
 Send `{"projectId":"proj-1","archived":true}` to archive a mapping or use `false` to restore it. The response is the updated project config. The same optional `archived` flag is accepted on each project in `POST /api/bugs/config`. It defaults to false and is omitted when false.
 
+The CLI equivalent is `jtao-bridge project archive --project-id <id>` with `--restore` to restore. MCP exposes `bug_project_archive` with the same `projectId` and `archived` fields as HTTP. Restoring re-enables disabled Meegle projects. Repeating an unchanged archive or restore skips the write and notification.
+
+Manual `/bind` and HTTP binding enable and unarchive the story. Automatic discovery skips disabled or archived stories. Only enabled, unarchived mappings contribute chats to the group report allowlist. `/unbind` archives stories losing their last chat and reports their IDs in `archivedProjectIds`. Stories with other chats stay active. Unbinding by project ID removes all chats, disables the project and archives it.
+
+Project writes record `updatedAt` in UTC RFC3339Nano format. Config submissions preserve timestamps for unchanged projects, ignoring the derived `storyWorkspaceRoot`. The overview stream checks config file modification time and size every second to pick up CLI and MCP writes.
+
 Changes refresh the overview stream. The mapping, chat bindings and historical cards remain available. Missing or invalid fields return HTTP 400 and an unknown project ID returns HTTP 404.
 
 ### `POST /api/bot/toggle`

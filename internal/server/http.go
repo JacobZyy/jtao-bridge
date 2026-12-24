@@ -180,6 +180,11 @@ func (b *Bridge) updateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b.configMu.Lock()
+	if err := b.reloadConfigLocked(); err != nil {
+		b.configMu.Unlock()
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
 	cfg := b.currentConfig()
 	if patch.OwnerOpenID != nil {
 		cfg.OwnerOpenID = *patch.OwnerOpenID

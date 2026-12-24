@@ -37,6 +37,7 @@ type Bridge struct {
 	config            atomic.Pointer[config.Config]
 	configMu          sync.Mutex
 	configFile        configFileState
+	beforeReload      *config.Config // Settings before a reload awaiting applyConfig, guarded by configMu.
 	serving           bool
 	botCancel         context.CancelFunc
 	botDone           chan struct{}
@@ -165,22 +166,41 @@ func statConfig() configFileState {
 func (b *Bridge) reloadExternalConfig() {
 	b.configMu.Lock()
 	defer b.configMu.Unlock()
-	state := statConfig()
-	if state == (configFileState{}) || state == b.configFile {
-		return
-	}
-	cfg, err := config.Load()
-	if err != nil {
+	if err := b.reloadConfigLocked(); err != nil {
 		slog.Warn("reload external config", "error", err)
 		return
 	}
+	if b.beforeReload != nil {
+		b.applyConfig(b.currentConfig(), false)
+	}
+}
+
+// reloadConfigLocked refreshes the mutation baseline under configMu. Defer
+// runtime changes and notification until the save or the next external poll.
+func (b *Bridge) reloadConfigLocked() error {
+	state := statConfig()
+	if state == (configFileState{}) || state == b.configFile {
+		return nil
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	if b.beforeReload == nil {
+		b.beforeReload = b.config.Load()
+	}
+	b.config.Store(&cfg)
 	b.configFile = state
-	b.applyConfig(cfg, false)
+	return nil
 }
 
 // applyConfig runs under configMu after persistence succeeds.
 func (b *Bridge) applyConfig(cfg config.Config, credentialsChanged bool) <-chan struct{} {
 	previous := b.currentConfig()
+	if b.beforeReload != nil {
+		previous = *b.beforeReload
+		b.beforeReload = nil
+	}
 	b.mu.Lock()
 	b.config.Store(&cfg)
 	// A patch supplying the interval replaces its pointer, even when the

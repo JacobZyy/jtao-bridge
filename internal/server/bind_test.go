@@ -810,6 +810,33 @@ func TestUnbindArchivesOnlyLastChatStories(t *testing.T) {
 	}
 }
 
+func TestRestorePreservesArchiveFromAnotherBridge(t *testing.T) {
+	cli := bridgeFixture(t)
+	post(t, cli, "/api/bugs/config", `{"projects":[
+		{"id":"a","name":"A","meegleProjectKey":"web","repoRole":"frontend","deliveryMode":"local_only","enabled":true},
+		{"id":"b","name":"B","meegleProjectKey":"api","repoRole":"frontend","deliveryMode":"local_only","archived":true}
+	]}`, http.StatusOK)
+	mcp, err := Open(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mcp.Close()
+
+	if _, err := cli.ArchiveProject(t.Context(), "a", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mcp.ArchiveProject(t.Context(), "b", false); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Projects) != 2 || !cfg.Projects[0].Archived || cfg.Projects[1].Archived || !cfg.Projects[1].Enabled {
+		t.Fatalf("expected A archived and B restored, got %+v", cfg.Projects)
+	}
+}
+
 func TestProjectUnbindAndIdempotentRestore(t *testing.T) {
 	b := bridgeFixture(t)
 	result, err := b.UnbindProject(t.Context(), UnbindRequest{ProjectID: "web"})

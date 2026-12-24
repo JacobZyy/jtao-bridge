@@ -289,6 +289,9 @@ type bindingOptions struct {
 func (b *Bridge) saveBinding(ctx context.Context, story meegle.StoryInfo, opts bindingOptions) (config.BugProjectConfig, error) {
 	b.configMu.Lock()
 	defer b.configMu.Unlock()
+	if err := b.reloadConfigLocked(); err != nil {
+		return config.BugProjectConfig{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return config.BugProjectConfig{}, err
 	}
@@ -400,6 +403,9 @@ func (b *Bridge) ArchiveProject(ctx context.Context, projectID string, archived 
 	}
 	b.configMu.Lock()
 	defer b.configMu.Unlock()
+	if err := b.reloadConfigLocked(); err != nil {
+		return config.BugProjectConfig{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return config.BugProjectConfig{}, err
 	}
@@ -431,6 +437,9 @@ func (b *Bridge) UnbindProject(ctx context.Context, req UnbindRequest) (UnbindRe
 	}
 	b.configMu.Lock()
 	defer b.configMu.Unlock()
+	if err := b.reloadConfigLocked(); err != nil {
+		return UnbindResult{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return UnbindResult{}, err
 	}
